@@ -1,0 +1,37 @@
+## whatnot bootleg givvy script test
+
+**free stuff test**  
+- stay mode - stay on one stream   
+- hop mode - hops after givvy pops  
+
+
+
+### Bluestacks setup:
+1. open instance -> Settings (gear icon) -> Advanced
+2. Toggle **Android debug bridge (ADB)** -> ON and save
+3. verify in ps (optional):  
+```powershell
+   & "C:\Program Files\BlueStacks_nxt\HD-Adb.exe" connect 127.0.0.1:5555
+   & "C:\Program Files\BlueStacks_nxt\HD-Adb.exe" devices
+```
+and `127.0.0.1:5555   device` exists
+
+### dependencies:
+```powershell
+python -m pip install -r requirements.txt
+```
+
+### launch:
+1. clone and cd to dir
+2. have instance open and be in stream
+3. terminal (hop default):
+```powershell
+   python main.py --debug
+```
+
+### controls:
+- m: toggle hop/stay
+- p: pause/resume
+- q: quit
+
+can config params on config.yaml# whatnot-givvy-test

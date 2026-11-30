@@ -1,0 +1,79 @@
+# Whatnot Giveaway Automation Configuration
+
+bluestacks:
+  window_title: "WHATNOT GIVVY FARM"
+  adb_path: "C:\\Program Files\\BlueStacks_nxt\\HD-Adb.exe"
+  adb_serial: "127.0.0.1:5555"
+  # Used only when analyzing Windows desktop screenshots (e.g., refs/*.png)
+  ref_viewport_width: 535
+
+behavior:
+  # Default runtime mode: "hop" (swipe after winner) or "stay" (remain on current stream)
+  default_mode: "hop"
+  # Seconds to search a stream with no active giveaway before swiping (mode-specific)
+  no_giveaway_timeout_hop_sec: 15.0
+  no_giveaway_timeout_stay_sec: 15.0
+  # Seconds to wait after entering a giveaway before assuming the stream stalled and hopping
+  entered_max_wait_sec: 330.0
+  # Grace window when checkmark disappears (e.g., masked by "Selecting Winner" banner)
+  outcome_verify_sec: 14.0
+  # Seconds of unchanged video frames before treating stream as frozen/ended
+  stale_frame_timeout_sec: 20.0
+  # Polling cadence in seconds (lower = tighter sync between BlueStacks and debug window)
+  poll_interval_sec: 0.15
+  # In HOP mode, after at least N hops down, randomly choose UP vs DOWN on each hop
+  min_down_hops_before_random: 2
+  random_up_chance: 0.50
+  # Post-action settle delays (seconds)
+  post_tap_pill_wait_sec: 0.85
+  post_enter_wait_sec: 1.0
+  post_swipe_settle_sec: 0.9
+
+vision:
+  # Templates directory (native 1:1 templates in refs/native/ take priority if present)
+  refs_dir: "refs"
+  native_refs_dir: "refs/native"
+  # Sobel gradient magnitude template matching thresholds
+  gift_sobel_threshold: 0.63
+  check_sobel_threshold: 0.70
+  # Consecutive frames required to confirm gift or checkmark detection
+  confirm_frames: 2
+  # Frame difference threshold (mean abs diff 0-255) below which frame is considered frozen
+  stale_diff_threshold: 1.2
+  # Streamer header difference threshold to confirm a swipe moved to a new stream
+  swipe_change_threshold: 4.5
+
+  # Normalized Android viewport ROIs: [x, y, width, height] in [0.0, 1.0]
+  rois:
+    giveaway_pill: [0.72, 0.05, 0.27, 0.20]
+    enter_modal: [0.02, 0.06, 0.96, 0.40]
+    banner: [0.02, 0.04, 0.96, 0.20]
+    streamer_header: [0.08, 0.01, 0.58, 0.07]
+    video_center: [0.15, 0.30, 0.70, 0.40]
+    chat_input: [0.02, 0.78, 0.65, 0.10]
+    homepage_top: [0.02, 0.03, 0.96, 0.16]
+    homepage_bottom: [0.02, 0.88, 0.96, 0.12]
+    homepage_first_card: [0.03, 0.15, 0.47, 0.42]
+
+humanize:
+  # Gaussian tap jitter radius in pixels
+  tap_jitter_px: 5
+  # Swipe coordinates as normalized fractions of Android viewport (bottom-to-top swipe for next stream)
+  swipe_start_x: 0.50
+  swipe_start_y: 0.72
+  swipe_end_x: 0.50
+  swipe_end_y: 0.24
+  # Reverse swipe coordinates (top-to-bottom swipe to go back up to previous streams)
+  swipe_up_start_y: 0.26
+  swipe_up_end_y: 0.76
+  swipe_jitter_px: 18
+  swipe_duration_min_ms: 280
+  swipe_duration_max_ms: 430
+  # Random extra delay between hops (seconds)
+  hop_cooldown_min_sec: 0.2
+  hop_cooldown_max_sec: 0.6
+
+logging:
+  level: "INFO"
+  save_debug_frames: false
+  debug_frames_dir: "logs/debug_frames"

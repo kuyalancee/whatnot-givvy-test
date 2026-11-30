@@ -1,0 +1,7 @@
+opencv-contrib-python>=4.10.0
+numpy>=2.0.0
+pillow>=11.0.0
+PyYAML>=6.0.2
+rapidocr-onnxruntime>=1.2.3
+pywin32>=308
+pytest>=8.0.0

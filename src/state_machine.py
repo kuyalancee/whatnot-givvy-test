@@ -1,0 +1,546 @@
+"""Finite-state machine driving Whatnot giveaway scanning, entry, waiting, and hopping."""
+
+from __future__ import annotations
+
+import logging
+import random
+import time
+from dataclasses import dataclass
+from enum import Enum
+from typing import Callable, Dict, Optional, Protocol, Tuple
+
+import numpy as np
+
+from src.vision import (
+    BannerDetection,
+    BannerStatus,
+    ModalAction,
+    ModalDetection,
+    PillDetection,
+    PillState,
+    VisionDetector,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class BotState(str, Enum):
+    SCANNING = "SCANNING"
+    ENTERING = "ENTERING"
+    ENTERED_WAITING = "ENTERED_WAITING"
+    VERIFYING_OUTCOME = "VERIFYING_OUTCOME"
+    HOPPING = "HOPPING"
+
+
+class RunMode(str, Enum):
+    STAY = "stay"
+    HOP = "hop"
+
+
+class DeviceController(Protocol):
+    """Protocol satisfied by AdbClient and test mocks."""
+
+    def screencap(self) -> np.ndarray: ...
+    def tap(self, x: int, y: int, jitter_px: int = 5) -> Tuple[int, int]: ...
+    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 340) -> None: ...
+    def back(self) -> None: ...
+
+
+@dataclass
+class BotStats:
+    streams_visited: int = 1
+    giveaways_entered: int = 0
+    buyer_giveaways_skipped: int = 0
+    stalls_recovered: int = 0
+    ended_streams_skipped: int = 0
+
+
+@dataclass
+class StepSnapshot:
+    state: BotState
+    mode: RunMode
+    state_elapsed_sec: float
+    pill: Optional[PillDetection]
+    modal: Optional[ModalDetection]
+    banner: Optional[BannerDetection]
+    last_action: str
+    stats: BotStats
+
+
+class GiveawayStateMachine:
+    """State machine managing Whatnot giveaway lifecycle on a single BlueStacks instance."""
+
+    def __init__(
+        self,
+        controller: DeviceController,
+        vision: VisionDetector,
+        config: Dict,
+        mode: Optional[RunMode] = None,
+        dry_run: bool = False,
+        clock: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.controller = controller
+        self.vision = vision
+        self.cfg = config
+        self.beh = config["behavior"]
+        self.vis_cfg = config["vision"]
+        self.hum = config["humanize"]
+
+        default_mode = RunMode(self.beh.get("default_mode", "stay"))
+        self.mode: RunMode = mode or default_mode
+        self.dry_run = dry_run
+        self.clock = clock
+        self.sleeper = sleeper
+
+        self.state: BotState = BotState.SCANNING
+        self.state_entered_at: float = self.clock()
+        self.stats = BotStats()
+        self.last_action: str = "Initialized"
+
+        self._last_frame: Optional[np.ndarray] = None
+        self._last_motion_at: float = self.clock()
+        self._last_banner_check_at: float = 0.0
+        self._last_homepage_check_at: float = 0.0
+        self._last_modal_check_at: float = 0.0
+        self.last_input_at: float = 0.0
+        self._stream_header_before_hop: Optional[np.ndarray] = None
+        self._last_modal_detect: Optional[ModalDetection] = None
+        self._last_banner_detect: Optional[BannerDetection] = None
+        self._enter_attempts_on_stream: int = 0
+        self._hop_direction: str = "down"
+        self._hops_in_direction: int = 0
+        self._consecutive_dead_up_hops: int = 0
+        self._pending_hop_dead: bool = False
+
+    def toggle_mode(self) -> RunMode:
+        """Toggle between STAY and HOP cleanly at runtime."""
+        self.mode = RunMode.HOP if self.mode == RunMode.STAY else RunMode.STAY
+        logger.info("Mode toggled -> %s", self.mode.value.upper())
+        self.last_action = f"Mode -> {self.mode.value.upper()}"
+        return self.mode
+
+    def set_mode(self, mode: RunMode) -> None:
+        self.mode = mode
+        logger.info("Mode set -> %s", self.mode.value.upper())
+
+    def _transition(self, new_state: BotState, reason: str) -> None:
+        now = self.clock()
+        logger.info("State %s -> %s (%s)", self.state.value, new_state.value, reason)
+        self.state = new_state
+        self.state_entered_at = now
+        self.last_action = reason
+        if new_state in (
+            BotState.SCANNING,
+            BotState.ENTERED_WAITING,
+            BotState.VERIFYING_OUTCOME,
+            BotState.HOPPING,
+        ):
+            self.vision.debouncer.reset()
+        if new_state == BotState.SCANNING:
+            self._last_modal_detect = None
+            self._last_banner_detect = None
+            self._last_banner_check_at = 0.0
+            self._last_homepage_check_at = 0.0
+            self._last_modal_check_at = 0.0
+        elif new_state == BotState.HOPPING:
+            self._enter_attempts_on_stream = 0
+
+    def _update_motion(self, frame: np.ndarray, now: float) -> float:
+        if self._last_frame is not None:
+            diff = self.vision.roi_diff(self._last_frame, frame, "video_center")
+            if diff >= float(self.vis_cfg.get("stale_diff_threshold", 1.2)):
+                self._last_motion_at = now
+        self._last_frame = frame
+        return now - self._last_motion_at
+
+    def step(self, frame: Optional[np.ndarray] = None) -> StepSnapshot:
+        """Execute one tick of the state machine on a captured frame."""
+        now = self.clock()
+        if frame is None:
+            frame = self.controller.screencap()
+
+        stale_elapsed = self._update_motion(frame, now)
+        state_elapsed = now - self.state_entered_at
+
+        pill = self.vision.detect_pill(frame)
+
+        # Periodically check for ended stream if video is completely frozen
+        stale_timeout = float(self.beh.get("stale_frame_timeout_sec", 20.0))
+        if self.state in (BotState.SCANNING, BotState.ENTERED_WAITING) and stale_elapsed >= stale_timeout:
+            if self.vision.detect_stream_ended_full(frame):
+                self.stats.ended_streams_skipped += 1
+                self._pending_hop_dead = True
+                self._transition(BotState.HOPPING, f"Stream ended (stale {stale_elapsed:.1f}s)")
+            elif stale_elapsed >= stale_timeout * 1.5:
+                self.stats.stalls_recovered += 1
+                self._pending_hop_dead = True
+                self._transition(BotState.HOPPING, f"Video frozen ({stale_elapsed:.1f}s)")
+
+        if self.state == BotState.SCANNING:
+            self._handle_scanning(frame, pill, state_elapsed, now)
+        elif self.state == BotState.ENTERING:
+            self._handle_entering(frame, pill)
+        elif self.state == BotState.ENTERED_WAITING:
+            self._handle_entered_waiting(frame, pill, state_elapsed, now)
+        elif self.state == BotState.VERIFYING_OUTCOME:
+            self._handle_verifying_outcome(frame, pill, state_elapsed)
+        elif self.state == BotState.HOPPING:
+            self._handle_hopping(frame)
+
+        return StepSnapshot(
+            state=self.state,
+            mode=self.mode,
+            state_elapsed_sec=self.clock() - self.state_entered_at,
+            pill=pill,
+            modal=self._last_modal_detect,
+            banner=self._last_banner_detect,
+            last_action=self.last_action,
+            stats=self.stats,
+        )
+
+    def _handle_scanning(
+        self,
+        frame: np.ndarray,
+        pill: PillDetection,
+        state_elapsed: float,
+        now: float,
+    ) -> None:
+        if pill.confirmed_state == PillState.CHECKMARK:
+            self._transition(BotState.ENTERED_WAITING, "Checkmark already active -> waiting")
+            return
+
+        if pill.confirmed_state == PillState.GIFT and pill.gift_center is not None:
+            tx, ty = pill.gift_center
+            if self.dry_run:
+                self.last_action = f"[DRY-RUN] Would tap giveaway pill at ({tx}, {ty})"
+                logger.info(self.last_action)
+                return
+            self._enter_attempts_on_stream += 1
+            tapped = self.controller.tap(tx, ty, jitter_px=int(self.hum.get("tap_jitter_px", 5)))
+            self.sleeper(float(self.beh.get("post_tap_pill_wait_sec", 0.85)))
+            self.last_input_at = self.clock()
+            self._transition(BotState.ENTERING, f"Tapped gift pill at {tapped}")
+            return
+
+        # Periodic banner check during scanning (immediate on frame #1 of a stream)
+        banner_interval = 0.8 if self.mode == RunMode.HOP else 2.5
+        if now - self._last_banner_check_at >= banner_interval:
+            self._last_banner_check_at = now
+            banner = self.vision.detect_banner_status(frame)
+            self._last_banner_detect = banner
+            if banner.status == BannerStatus.STREAM_ENDED:
+                self.stats.ended_streams_skipped += 1
+                self._pending_hop_dead = True
+                self._transition(BotState.HOPPING, "Stream ended banner detected")
+                return
+            if self.mode == RunMode.HOP and banner.status in (
+                BannerStatus.GIVEAWAY_WINNER,
+                BannerStatus.SELECTING_WINNER,
+            ):
+                self._pending_hop_dead = False
+                self._transition(BotState.HOPPING, f"Giveaway ending ({banner.status.value}) -> hopping")
+                self._handle_hopping(frame)
+                return
+
+        # Decoupled homepage recovery check (every 3.0s to avoid extra OCR calls per frame)
+        if now - self._last_homepage_check_at >= 3.0:
+            self._last_homepage_check_at = now
+            first_stream = self.vision.detect_homepage(frame)
+            if first_stream is not None:
+                fx, fy = first_stream
+                if self.dry_run:
+                    self.last_action = f"[DRY-RUN] Homepage detected -> would tap first stream at ({fx}, {fy})"
+                    logger.info(self.last_action)
+                    return
+                tapped = self.controller.tap(fx, fy, jitter_px=int(self.hum.get("tap_jitter_px", 5)))
+                self.sleeper(float(self.beh.get("post_swipe_settle_sec", 0.9)))
+                self.last_input_at = self.clock()
+                self.stats.streams_visited += 1
+                self._last_frame = None
+                self._last_motion_at = self.clock()
+                self._transition(BotState.SCANNING, f"Homepage detected -> tapped first stream at {tapped}")
+                return
+
+        # Fast white-capsule-only check if pill isn't visible (~1ms when no modal is open)
+        if pill.raw_state == PillState.NONE and now - self._last_modal_check_at >= 1.5:
+            self._last_modal_check_at = now
+            modal = self.vision.detect_enter_modal(frame, allow_full_roi_fallback=False)
+            self._last_modal_detect = modal
+            if modal.action == ModalAction.BUYER_ONLY:
+                self.stats.buyer_giveaways_skipped += 1
+                self._pending_hop_dead = True
+                self._transition(BotState.HOPPING, "Buyer's giveaway ('How to Enter') open -> hopping")
+                self._handle_hopping(frame)
+                return
+            if modal.action == ModalAction.ENTER_BUTTON:
+                self._transition(BotState.ENTERING, "Open Enter Giveaway modal detected")
+                return
+
+        if self.mode == RunMode.HOP:
+            no_givvy_timeout = float(
+                self.beh.get("no_giveaway_timeout_hop_sec", self.beh.get("no_giveaway_timeout_sec", 10.0))
+            )
+        else:
+            no_givvy_timeout = float(
+                self.beh.get("no_giveaway_timeout_stay_sec", self.beh.get("no_giveaway_timeout_sec", 20.0))
+            )
+        if state_elapsed >= no_givvy_timeout:
+            self._pending_hop_dead = True
+            self._transition(BotState.HOPPING, f"No giveaway for {no_givvy_timeout:.0f}s")
+
+    def _handle_entering(self, frame: np.ndarray, pill: PillDetection) -> None:
+        # If checkmark already appeared (e.g. instant transition), treat as entered
+        if pill.confirmed_state == PillState.CHECKMARK:
+            self.stats.giveaways_entered += 1
+            self._transition(BotState.ENTERED_WAITING, "Checkmark confirmed")
+            return
+
+        modal = self.vision.detect_enter_modal(frame)
+        self._last_modal_detect = modal
+
+        if modal.action == ModalAction.ENTER_BUTTON and modal.button_center is not None:
+            bx, by = modal.button_center
+            if self.dry_run:
+                self.last_action = f"[DRY-RUN] Would tap Enter button at ({bx}, {by})"
+                logger.info(self.last_action)
+                return
+            tapped = self.controller.tap(bx, by, jitter_px=int(self.hum.get("tap_jitter_px", 5)))
+            self.sleeper(float(self.beh.get("post_enter_wait_sec", 1.0)))
+            self.last_input_at = self.clock()
+            self.stats.giveaways_entered += 1
+            title_note = f" ({modal.title_guess})" if modal.title_guess else ""
+            self._transition(BotState.ENTERED_WAITING, f"Entered giveaway{title_note} at {tapped}")
+            return
+
+        if modal.action == ModalAction.BUYER_ONLY:
+            self.stats.buyer_giveaways_skipped += 1
+            self._pending_hop_dead = True
+            # Do NOT press KEYCODE_BACK (it exits the stream to the Whatnot homepage); swipe immediately instead
+            self._transition(BotState.HOPPING, "Buyer's giveaway ('How to Enter') skipped -> hopping")
+            self._handle_hopping(frame)
+            return
+
+        # Modal timeout (~4.5s) -> tap neutral center video to collapse overlay without leaving stream
+        if (self.clock() - self.state_entered_at) >= 4.5:
+            if not self.dry_run:
+                h, w = frame.shape[:2]
+                self.controller.tap(int(w * 0.50), int(h * 0.50), jitter_px=12)
+                self.sleeper(0.6)
+                self.last_input_at = self.clock()
+            if self._enter_attempts_on_stream >= 2:
+                self._pending_hop_dead = True
+                self._transition(BotState.HOPPING, "Unknown/ineligible modal after retry -> hopping")
+            else:
+                self._transition(BotState.SCANNING, "Modal button not found -> rescanning")
+
+    def _handle_entered_waiting(
+        self,
+        frame: np.ndarray,
+        pill: PillDetection,
+        state_elapsed: float,
+        now: float,
+    ) -> None:
+        # Check timeout guard first (330s default)
+        max_wait = float(self.beh.get("entered_max_wait_sec", 330.0))
+        if state_elapsed >= max_wait:
+            self.stats.stalls_recovered += 1
+            self._transition(BotState.HOPPING, f"Entered wait exceeded {max_wait:.0f}s -> stalled")
+            return
+
+        # Periodically inspect upper banner for winner selection / stream end
+        if now - self._last_banner_check_at >= 1.5:
+            self._last_banner_check_at = now
+            banner = self.vision.detect_banner_status(frame)
+            self._last_banner_detect = banner
+            if banner.status in (BannerStatus.SELECTING_WINNER, BannerStatus.GIVEAWAY_WINNER):
+                self._transition(BotState.VERIFYING_OUTCOME, f"Banner: {banner.status.value}")
+                return
+            if banner.status == BannerStatus.STREAM_ENDED:
+                self.stats.ended_streams_skipped += 1
+                self._transition(BotState.HOPPING, "Stream ended while waiting")
+                return
+
+        # If checkmark disappears (e.g. covered by Selecting Winner banner or cycle reset), verify outcome
+        if pill.raw_state == PillState.NONE and pill.confirmed_state == PillState.NONE and state_elapsed >= 2.0:
+            self._transition(BotState.VERIFYING_OUTCOME, "Checkmark vanished -> verifying outcome")
+        elif pill.confirmed_state == PillState.GIFT and state_elapsed >= 3.0:
+            # New unentered giveaway immediately appeared!
+            if self.mode == RunMode.HOP:
+                self._transition(BotState.HOPPING, "Previous giveaway finished -> hopping")
+            else:
+                self._transition(BotState.SCANNING, "New giveaway active -> staying")
+
+    def _handle_verifying_outcome(
+        self,
+        frame: np.ndarray,
+        pill: PillDetection,
+        state_elapsed: float,
+    ) -> None:
+        banner = self.vision.detect_banner_status(frame)
+        self._last_banner_detect = banner
+
+        if banner.status == BannerStatus.STREAM_ENDED:
+            self.stats.ended_streams_skipped += 1
+            self._pending_hop_dead = True
+            self._transition(BotState.HOPPING, "Stream ended during outcome check")
+            return
+
+        if banner.status == BannerStatus.GIVEAWAY_WINNER:
+            if self.mode == RunMode.HOP:
+                self._transition(BotState.HOPPING, "Winner announced -> hopping")
+            else:
+                # Wait briefly for banner to clear before scanning for next giveaway
+                if state_elapsed >= 4.0:
+                    self._transition(BotState.SCANNING, "Winner announced -> staying for next")
+            return
+
+        # Only restore to waiting if no winner/selecting banner is present and 2 fresh checkmarks confirm it
+        if banner.status == BannerStatus.NONE and pill.confirmed_state == PillState.CHECKMARK:
+            self._transition(BotState.ENTERED_WAITING, "Checkmark restored -> continue waiting")
+            return
+
+        verify_window = float(self.beh.get("outcome_verify_sec", 14.0))
+        if pill.confirmed_state == PillState.GIFT:
+            if self.mode == RunMode.HOP:
+                self._transition(BotState.HOPPING, "Cycle reset detected -> hopping")
+            else:
+                self._transition(BotState.SCANNING, "Next giveaway detected -> staying")
+            return
+
+        if state_elapsed >= verify_window:
+            if self.mode == RunMode.HOP:
+                self._transition(BotState.HOPPING, "Outcome verified -> hopping")
+            else:
+                self._transition(BotState.SCANNING, "Outcome verified -> staying to scan")
+
+    def _swipe_coords(self, width: int, height: int, direction: str) -> Tuple[int, int, int, int, int]:
+        jitter = int(self.hum.get("swipe_jitter_px", 18))
+        sx = int(width * float(self.hum.get("swipe_start_x", 0.50))) + random.randint(-jitter, jitter)
+        ex = int(width * float(self.hum.get("swipe_end_x", 0.50))) + random.randint(-jitter, jitter)
+        if direction == "up":
+            sy = int(height * float(self.hum.get("swipe_up_start_y", 0.26))) + random.randint(-jitter, jitter)
+            ey = int(height * float(self.hum.get("swipe_up_end_y", 0.76))) + random.randint(-jitter, jitter)
+        else:
+            sy = int(height * float(self.hum.get("swipe_start_y", 0.72))) + random.randint(-jitter, jitter)
+            ey = int(height * float(self.hum.get("swipe_end_y", 0.24))) + random.randint(-jitter, jitter)
+        dur = random.randint(
+            int(self.hum.get("swipe_duration_min_ms", 280)),
+            int(self.hum.get("swipe_duration_max_ms", 430)),
+        )
+        return sx, sy, ex, ey, dur
+
+    def _advance_ping_pong(self, hit_top: bool = False) -> None:
+        min_down = int(self.beh.get("min_down_hops_before_random", 2))
+        up_chance = float(self.beh.get("random_up_chance", 0.50))
+        if self.mode != RunMode.HOP or up_chance <= 0.0:
+            self._hop_direction = "down"
+            self._hops_in_direction = 0
+            self._consecutive_dead_up_hops = 0
+            self._pending_hop_dead = False
+            return
+
+        if hit_top:
+            # Hit top of feed while swiping UP and immediately swiped DOWN once
+            self._hop_direction = "down"
+            self._hops_in_direction = 1
+            self._consecutive_dead_up_hops = 0
+            self._pending_hop_dead = False
+            return
+
+        if self._hop_direction == "down":
+            self._hops_in_direction += 1
+            self._consecutive_dead_up_hops = 0
+        else:
+            if self._pending_hop_dead:
+                self._consecutive_dead_up_hops += 1
+            else:
+                self._consecutive_dead_up_hops = 0
+
+        self._pending_hop_dead = False
+
+        if self._consecutive_dead_up_hops >= 3:
+            logger.info("3 consecutive dead UP hops -> forcing DOWN")
+            self._hop_direction = "down"
+            self._consecutive_dead_up_hops = 0
+            return
+
+        if self._hops_in_direction < min_down:
+            self._hop_direction = "down"
+            return
+
+        self._hop_direction = "up" if random.random() < up_chance else "down"
+
+    def _handle_hopping(self, frame: np.ndarray) -> None:
+        up_chance = float(self.beh.get("random_up_chance", 0.50))
+        direction = self._hop_direction if (self.mode == RunMode.HOP and up_chance > 0.0) else "down"
+        if self.dry_run:
+            self.last_action = f"[DRY-RUN] Would swipe {direction.upper()} to next stream"
+            logger.info(self.last_action)
+            self._advance_ping_pong()
+            self._transition(BotState.SCANNING, "Dry-run hop complete")
+            return
+
+        h, w = frame.shape[:2]
+        self._stream_header_before_hop = frame
+        before_handle = self.vision.detect_streamer_handle(frame)
+        sx, sy, ex, ey, dur = self._swipe_coords(w, h, direction)
+
+        self.controller.swipe(sx, sy, ex, ey, duration_ms=dur)
+        settle = float(self.beh.get("post_swipe_settle_sec", 0.9))
+        extra = random.uniform(
+            float(self.hum.get("hop_cooldown_min_sec", 0.2)),
+            float(self.hum.get("hop_cooldown_max_sec", 0.6)),
+        )
+        self.sleeper(settle + extra)
+
+        # Verify stream changed (handle equality first, pixel diff fallback) or recover homepage
+        after_frame = self.controller.screencap()
+        first_stream = self.vision.detect_homepage(after_frame)
+        if first_stream is not None:
+            fx, fy = first_stream
+            tapped = self.controller.tap(fx, fy, jitter_px=int(self.hum.get("tap_jitter_px", 5)))
+            self.sleeper(settle)
+            self.stats.streams_visited += 1
+            self._advance_ping_pong(hit_top=True)
+            self._last_frame = None
+            self._last_motion_at = self.clock()
+            self._transition(BotState.SCANNING, f"Landed on homepage after swipe -> tapped first stream at {tapped}")
+            return
+
+        after_handle = self.vision.detect_streamer_handle(after_frame)
+        same_handle = VisionDetector.handles_match(before_handle, after_handle)
+        header_diff = self.vision.roi_diff(self._stream_header_before_hop, after_frame, "streamer_header")
+        min_diff = float(self.vis_cfg.get("swipe_change_threshold", 4.5))
+        same_stream = same_handle if same_handle is not None else (header_diff < min_diff)
+
+        hit_top = False
+        if same_stream:
+            if direction == "up":
+                # Hit top of feed -> reverse downward immediately
+                logger.info(
+                    "Reached top of feed while swiping UP (handle=%s->%s, diff=%.2f); switching DOWN",
+                    before_handle,
+                    after_handle,
+                    header_diff,
+                )
+                hit_top = True
+                sx, sy, ex, ey, dur = self._swipe_coords(w, h, "down")
+                self.controller.swipe(sx, sy, ex, ey, duration_ms=dur)
+                self.sleeper(settle)
+            else:
+                logger.warning(
+                    "Stream unchanged after DOWN swipe (handle=%s->%s, diff=%.2f); retrying swipe",
+                    before_handle,
+                    after_handle,
+                    header_diff,
+                )
+                self.controller.swipe(sx, sy, ex, max(20, ey - 40), duration_ms=dur + 60)
+                self.sleeper(settle)
+
+        self.stats.streams_visited += 1
+        self._advance_ping_pong(hit_top=hit_top)
+        self._last_frame = None
+        self._last_motion_at = self.clock()
+        self.last_input_at = self._last_motion_at
+        self._transition(BotState.SCANNING, f"Swiped {direction.upper()} to next stream")

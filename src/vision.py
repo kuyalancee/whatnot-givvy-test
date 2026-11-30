@@ -1,0 +1,520 @@
+"""Computer vision & OCR detectors for Whatnot giveaways in BlueStacks."""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections import deque
+from dataclasses import dataclass
+from difflib import SequenceMatcher
+from enum import Enum
+from pathlib import Path
+from typing import Deque, Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+
+class PillState(str, Enum):
+    NONE = "none"
+    GIFT = "gift"
+    CHECKMARK = "checkmark"
+
+
+class ModalAction(str, Enum):
+    NONE = "none"
+    ENTER_BUTTON = "enter_button"
+    BUYER_ONLY = "buyer_only"
+
+
+class BannerStatus(str, Enum):
+    NONE = "none"
+    SELECTING_WINNER = "selecting_winner"
+    GIVEAWAY_WINNER = "giveaway_winner"
+    STREAM_ENDED = "stream_ended"
+
+
+@dataclass(frozen=True)
+class PillDetection:
+    raw_state: PillState
+    confirmed_state: PillState
+    gift_score: float
+    check_score: float
+    gift_center: Optional[Tuple[int, int]]
+    check_center: Optional[Tuple[int, int]]
+    roi_box: Tuple[int, int, int, int]  # (x1, y1, x2, y2)
+
+
+@dataclass(frozen=True)
+class ModalDetection:
+    action: ModalAction
+    button_center: Optional[Tuple[int, int]]
+    button_box: Optional[Tuple[int, int, int, int]]
+    ocr_texts: List[str]
+    title_guess: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class BannerDetection:
+    status: BannerStatus
+    ocr_texts: List[str]
+    roi_box: Tuple[int, int, int, int]
+
+
+def crop_bluestacks_screenshot(img: np.ndarray) -> np.ndarray:
+    """Strip BlueStacks window chrome (top titlebar + right toolbar) from desktop PNGs.
+
+    Intended for offline testing against Windows screenshots like refs/*.png (~582x1000).
+    If the image already looks like a 9:16 Android framebuffer, returns it unchanged.
+    """
+    h, w = img.shape[:2]
+    aspect = w / float(h)
+    # Pure 9:16 portrait is ~0.5625; BlueStacks frame with chrome is slightly wider (~0.582)
+    # and has a ~49px top bar and ~47px right bar at 1000px height.
+    if 0.575 <= aspect <= 0.62 and h >= 700:
+        top = int(round(h * 0.049))
+        right = int(round(w * (535.0 / 582.0)))
+        return img[top:h, 0:right]
+    return img
+
+
+def roi_to_pixels(roi_norm: List[float], width: int, height: int) -> Tuple[int, int, int, int]:
+    """Convert normalized [x, y, w, h] into clamped (x1, y1, x2, y2) pixel bounds."""
+    nx, ny, nw, nh = roi_norm
+    x1 = max(0, min(width - 1, int(round(nx * width))))
+    y1 = max(0, min(height - 1, int(round(ny * height))))
+    x2 = max(x1 + 1, min(width, int(round((nx + nw) * width))))
+    y2 = max(y1 + 1, min(height, int(round((ny + nh) * height))))
+    return x1, y1, x2, y2
+
+
+def sobel_magnitude(bgr: np.ndarray) -> np.ndarray:
+    """Compute Sobel gradient magnitude from a BGR crop to suppress translucent backgrounds."""
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    return cv2.magnitude(gx, gy)
+
+
+def preprocess_for_ocr(bgr: np.ndarray, scale: float = 2.0) -> np.ndarray:
+    """Upscale and enhance local contrast (CLAHE) for OCR on translucent dark overlays."""
+    if scale != 1.0:
+        bgr = cv2.resize(bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+    l_enhanced = clahe.apply(l_ch)
+    return cv2.cvtColor(cv2.merge((l_enhanced, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+
+
+class FrameDebouncer:
+    """Requires N consecutive identical non-NONE states (or N NONEs) to confirm transitions."""
+
+    def __init__(self, confirm_frames: int = 2) -> None:
+        self.confirm_frames = max(1, confirm_frames)
+        self._history: Deque[PillState] = deque(maxlen=self.confirm_frames)
+        self._confirmed: PillState = PillState.NONE
+
+    def reset(self) -> None:
+        self._history.clear()
+        self._confirmed = PillState.NONE
+
+    def update(self, raw_state: PillState) -> PillState:
+        self._history.append(raw_state)
+        if len(self._history) == self.confirm_frames and all(s == raw_state for s in self._history):
+            self._confirmed = raw_state
+        return self._confirmed
+
+
+class VisionDetector:
+    """Encapsulates Sobel template matching, white-capsule detection, and RapidOCR."""
+
+    def __init__(self, config: Dict) -> None:
+        self.cfg = config
+        vision_cfg = config["vision"]
+        bs_cfg = config.get("bluestacks", {})
+
+        self.refs_dir = Path(vision_cfg.get("refs_dir", "refs"))
+        self.native_refs_dir = Path(vision_cfg.get("native_refs_dir", "refs/native"))
+        self.ref_viewport_width = int(bs_cfg.get("ref_viewport_width", 535))
+
+        self.gift_threshold = float(vision_cfg.get("gift_sobel_threshold", 0.68))
+        self.check_threshold = float(vision_cfg.get("check_sobel_threshold", 0.70))
+        self.rois = vision_cfg["rois"]
+
+        self.debouncer = FrameDebouncer(int(vision_cfg.get("confirm_frames", 2)))
+        self._ocr_engine = None  # Lazy-loaded to keep non-OCR startup instant
+
+        self._gift_glyph, self._gift_base_w = self._load_glyph_template(
+            native_name="gift_glyph.png",
+            fallback_name="not_entered_gift_icon.png",
+            fallback_crop=(22, 50, 4, 32),  # y1, y2, x1, x2 inside 81x54 pill
+        )
+        self._check_glyph, self._check_base_w = self._load_glyph_template(
+            native_name="check_glyph.png",
+            fallback_name="entered_checkmark.png",
+            fallback_crop=(24, 54, 6, 34),  # y1, y2, x1, x2 inside 87x58 pill
+        )
+        self._scaled_cache: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+
+    def _load_glyph_template(
+        self,
+        native_name: str,
+        fallback_name: str,
+        fallback_crop: Tuple[int, int, int, int],
+    ) -> Tuple[np.ndarray, int]:
+        native_path = self.native_refs_dir / native_name
+        if native_path.exists():
+            img = cv2.imread(str(native_path))
+            if img is None:
+                raise FileNotFoundError(f"Failed to read native template: {native_path}")
+            # Native templates may store optional metadata or use current viewport; check companion meta if any
+            meta_path = self.native_refs_dir / "meta.txt"
+            base_w = self.ref_viewport_width
+            if meta_path.exists():
+                m = re.search(r"viewport_width=(\d+)", meta_path.read_text(encoding="utf-8"))
+                if m:
+                    base_w = int(m.group(1))
+            logger.info("Loaded native glyph template: %s (base_w=%d)", native_path, base_w)
+            return img, base_w
+
+        fallback_path = self.refs_dir / fallback_name
+        img = cv2.imread(str(fallback_path))
+        if img is None:
+            raise FileNotFoundError(
+                f"Reference template not found: {fallback_path} (and no {native_path})"
+            )
+        y1, y2, x1, x2 = fallback_crop
+        glyph = img[y1:y2, x1:x2]
+        logger.info("Loaded cropped glyph from %s -> shape %s", fallback_path, glyph.shape)
+        return glyph, self.ref_viewport_width
+
+    def _get_sobel_glyphs(self, viewport_width: int) -> Tuple[np.ndarray, np.ndarray]:
+        if viewport_width in self._scaled_cache:
+            return self._scaled_cache[viewport_width]
+
+        def _scale_feat(tmpl: np.ndarray, base_w: int) -> np.ndarray:
+            scale = viewport_width / float(base_w)
+            if abs(scale - 1.0) > 0.02:
+                interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+                resized = cv2.resize(
+                    tmpl,
+                    (max(8, int(round(tmpl.shape[1] * scale))), max(8, int(round(tmpl.shape[0] * scale)))),
+                    interpolation=interp,
+                )
+            else:
+                resized = tmpl
+            return sobel_magnitude(resized)
+
+        pair = (
+            _scale_feat(self._gift_glyph, self._gift_base_w),
+            _scale_feat(self._check_glyph, self._check_base_w),
+        )
+        self._scaled_cache[viewport_width] = pair
+        return pair
+
+    @property
+    def ocr(self):
+        if self._ocr_engine is None:
+            from rapidocr_onnxruntime import RapidOCR
+
+            self._ocr_engine = RapidOCR()
+        return self._ocr_engine
+
+    def _run_ocr(self, bgr: np.ndarray) -> List[Tuple[List[List[float]], str, float]]:
+        result, _ = self.ocr(bgr)
+        if not result:
+            return []
+        return result
+
+    def detect_pill(self, frame: np.ndarray, use_debouncer: bool = True) -> PillDetection:
+        """Detect unentered gift icon vs entered checkmark inside the top-right ROI."""
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = roi_to_pixels(self.rois["giveaway_pill"], w, h)
+        roi = frame[y1:y2, x1:x2]
+
+        f_gift, f_check = self._get_sobel_glyphs(w)
+        f_roi = sobel_magnitude(roi)
+
+        gift_score = 0.0
+        check_score = 0.0
+        gift_center: Optional[Tuple[int, int]] = None
+        check_center: Optional[Tuple[int, int]] = None
+
+        if f_roi.shape[0] >= f_gift.shape[0] and f_roi.shape[1] >= f_gift.shape[1]:
+            _, gift_score, _, g_loc = cv2.minMaxLoc(cv2.matchTemplate(f_roi, f_gift, cv2.TM_CCOEFF_NORMED))
+            # Offset click slightly right/up toward pill center for safer tap target
+            gx = x1 + g_loc[0] + int(f_gift.shape[1] * 0.9)
+            gy = y1 + g_loc[1] + int(f_gift.shape[0] * 0.4)
+            gift_center = (gx, gy)
+
+        if f_roi.shape[0] >= f_check.shape[0] and f_roi.shape[1] >= f_check.shape[1]:
+            _, check_score, _, c_loc = cv2.minMaxLoc(cv2.matchTemplate(f_roi, f_check, cv2.TM_CCOEFF_NORMED))
+            cx = x1 + c_loc[0] + int(f_check.shape[1] * 0.9)
+            cy = y1 + c_loc[1] + int(f_check.shape[0] * 0.4)
+            check_center = (cx, cy)
+
+        raw_state = PillState.NONE
+        if gift_score >= self.gift_threshold and gift_score > check_score:
+            raw_state = PillState.GIFT
+        elif check_score >= self.check_threshold and check_score >= gift_score:
+            raw_state = PillState.CHECKMARK
+
+        confirmed = self.debouncer.update(raw_state) if use_debouncer else raw_state
+        return PillDetection(
+            raw_state=raw_state,
+            confirmed_state=confirmed,
+            gift_score=float(gift_score),
+            check_score=float(check_score),
+            gift_center=gift_center,
+            check_center=check_center,
+            roi_box=(x1, y1, x2, y2),
+        )
+
+    def detect_enter_modal(
+        self,
+        frame: np.ndarray,
+        allow_full_roi_fallback: bool = True,
+    ) -> ModalDetection:
+        """Find the 'Enter Giveaway' / 'Follow Host & Enter Giveaway' white capsule or buyer gate."""
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = roi_to_pixels(self.rois["enter_modal"], w, h)
+        roi = frame[y1:y2, x1:x2]
+        roi_h, roi_w = roi.shape[:2]
+
+        # 1. Primary path: locate opaque white capsule buttons (y varies between standard & gift card modals)
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        white_mask = cv2.inRange(hsv, (0, 0, 215), (180, 40, 255))
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 3))
+        white_mask = cv2.morphologyEx(white_mask, cv2.MORPH_CLOSE, kernel)
+
+        contours, _ = cv2.findContours(white_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        candidates: List[Tuple[int, int, int, int]] = []
+        for cnt in contours:
+            bx, by, bw, bh = cv2.boundingRect(cnt)
+            if bw >= int(roi_w * 0.65) and int(h * 0.022) <= bh <= int(h * 0.085):
+                if bw / float(max(1, bh)) >= 4.0:
+                    candidates.append((bx, by, bw, bh))
+
+        all_texts: List[str] = []
+        for bx, by, bw, bh in sorted(candidates, key=lambda b: b[1]):
+            pad = 4
+            cx1 = max(0, bx - pad)
+            cy1 = max(0, by - pad)
+            cx2 = min(roi_w, bx + bw + pad)
+            cy2 = min(roi_h, by + bh + pad)
+            crop = roi[cy1:cy2, cx1:cx2]
+            upscaled = cv2.resize(crop, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            ocr_hits = self._run_ocr(upscaled)
+            joined = " ".join(txt for _, txt, _ in ocr_hits).strip()
+            if joined:
+                all_texts.append(joined)
+
+            norm = joined.lower()
+            if self._is_enter_text(norm):
+                full_box = (x1 + bx, y1 + by, x1 + bx + bw, y1 + by + bh)
+                center = (x1 + bx + bw // 2, y1 + by + bh // 2)
+                return ModalDetection(
+                    action=ModalAction.ENTER_BUTTON,
+                    button_center=center,
+                    button_box=full_box,
+                    ocr_texts=all_texts,
+                )
+            if self._is_buyer_text(norm):
+                return ModalDetection(
+                    action=ModalAction.BUYER_ONLY,
+                    button_center=None,
+                    button_box=(x1 + bx, y1 + by, x1 + bx + bw, y1 + by + bh),
+                    ocr_texts=all_texts,
+                )
+
+        if not allow_full_roi_fallback:
+            return ModalDetection(
+                action=ModalAction.NONE,
+                button_center=None,
+                button_box=None,
+                ocr_texts=all_texts,
+            )
+
+        # 2. Fallback: OCR the full enter_modal ROI (useful if button color differs or buyer prompt has no white capsule)
+        ocr_input = preprocess_for_ocr(roi, scale=2.0)
+        hits = self._run_ocr(ocr_input)
+        title_guess: Optional[str] = None
+        for box, txt, _score in hits:
+            clean = txt.strip()
+            if not clean:
+                continue
+            all_texts.append(clean)
+            if title_guess is None and len(clean) >= 3 and "entries" not in clean.lower():
+                title_guess = clean
+
+            norm = clean.lower()
+            if self._is_enter_text(norm):
+                xs = [p[0] / 2.0 for p in box]
+                ys = [p[1] / 2.0 for p in box]
+                bx1, bx2 = int(x1 + min(xs)), int(x1 + max(xs))
+                by1, by2 = int(y1 + min(ys)), int(y1 + max(ys))
+                return ModalDetection(
+                    action=ModalAction.ENTER_BUTTON,
+                    button_center=((bx1 + bx2) // 2, (by1 + by2) // 2),
+                    button_box=(bx1, by1, bx2, by2),
+                    ocr_texts=all_texts,
+                    title_guess=title_guess,
+                )
+            if self._is_buyer_text(norm):
+                return ModalDetection(
+                    action=ModalAction.BUYER_ONLY,
+                    button_center=None,
+                    button_box=None,
+                    ocr_texts=all_texts,
+                    title_guess=title_guess,
+                )
+
+        return ModalDetection(
+            action=ModalAction.NONE,
+            button_center=None,
+            button_box=None,
+            ocr_texts=all_texts,
+            title_guess=title_guess,
+        )
+
+    def detect_banner_status(self, frame: np.ndarray) -> BannerDetection:
+        """Read top banners for 'Selecting Winner', 'Giveaway Winner', or ended-stream notices."""
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = roi_to_pixels(self.rois["banner"], w, h)
+        roi = frame[y1:y2, x1:x2]
+        ocr_img = preprocess_for_ocr(roi, scale=2.0)
+        hits = self._run_ocr(ocr_img)
+        texts = [txt.strip() for _, txt, _ in hits if txt.strip()]
+        combined = " ".join(texts).lower()
+
+        status = BannerStatus.NONE
+        if any(k in combined for k in ("giveaway winner", "won the giveaway")):
+            status = BannerStatus.GIVEAWAY_WINNER
+        elif "selecting winner" in combined or "drawing winner" in combined:
+            status = BannerStatus.SELECTING_WINNER
+        elif any(k in combined for k in ("stream has ended", "live has ended", "broadcast ended", "show ended")):
+            status = BannerStatus.STREAM_ENDED
+
+        return BannerDetection(status=status, ocr_texts=texts, roi_box=(x1, y1, x2, y2))
+
+    def detect_stream_ended_full(self, frame: np.ndarray) -> bool:
+        """Check center screen for ended-stream notices when video appears stale."""
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = roi_to_pixels(self.rois["video_center"], w, h)
+        roi = frame[y1:y2, x1:x2]
+        hits = self._run_ocr(preprocess_for_ocr(roi, scale=1.5))
+        combined = " ".join(txt.lower() for _, txt, _ in hits)
+        return any(
+            k in combined
+            for k in ("stream has ended", "live has ended", "this live has ended", "broadcast has ended")
+        )
+
+    def detect_homepage(self, frame: np.ndarray) -> Optional[Tuple[int, int]]:
+        """Detect if Whatnot is on the Home feed and return the tap point for the first stream."""
+        h, w = frame.shape[:2]
+
+        # Safeguard: live streams show "Say something..." in the chat input bar
+        chat_roi_norm = self.rois.get("chat_input", [0.02, 0.78, 0.65, 0.10])
+        cx1, cy1, cx2, cy2 = roi_to_pixels(chat_roi_norm, w, h)
+        chat_hits = self._run_ocr(preprocess_for_ocr(frame[cy1:cy2, cx1:cx2], scale=1.5))
+        chat_txt = " ".join(t.lower() for _, t, _ in chat_hits)
+        if "say something" in chat_txt:
+            return None
+
+        top_norm = self.rois.get("homepage_top", [0.02, 0.03, 0.96, 0.16])
+        bot_norm = self.rois.get("homepage_bottom", [0.02, 0.88, 0.96, 0.12])
+        tx1, ty1, tx2, ty2 = roi_to_pixels(top_norm, w, h)
+        bx1, by1, bx2, by2 = roi_to_pixels(bot_norm, w, h)
+
+        top_crop = frame[ty1:ty2, tx1:tx2]
+        bot_crop = frame[by1:by2, bx1:bx2]
+        if top_crop.shape[1] == bot_crop.shape[1]:
+            stacked = np.vstack((top_crop, bot_crop))
+            nav_hits = self._run_ocr(preprocess_for_ocr(stacked, scale=1.5))
+        else:
+            nav_hits = self._run_ocr(preprocess_for_ocr(top_crop, scale=1.5)) + self._run_ocr(
+                preprocess_for_ocr(bot_crop, scale=1.5)
+            )
+        tokens = " ".join(t.lower() for _, t, _ in nav_hits)
+
+        home_markers = (
+            "search whatnot",
+            "for you",
+            "followed hosts",
+            "following",
+            "categories",
+            "browse",
+            "activity",
+            "account",
+            "profile",
+            "sell",
+            "search",
+        )
+        matches = sum(1 for m in home_markers if m in tokens)
+        if matches < 2:
+            return None
+
+        # Find the first stream card in the top-left feed grid
+        card_norm = self.rois.get("homepage_first_card", [0.03, 0.15, 0.47, 0.42])
+        fx1, fy1, fx2, fy2 = roi_to_pixels(card_norm, w, h)
+        card_hits = self._run_ocr(preprocess_for_ocr(frame[fy1:fy2, fx1:fx2], scale=1.5))
+        for box, txt, _score in card_hits:
+            low = txt.lower()
+            if "live" in low or re.search(r"\b\d+\b", low):
+                ys = [p[1] / 1.5 for p in box]
+                target_y = min(int(h * 0.48), max(int(h * 0.22), int(fy1 + min(ys) + h * 0.10)))
+                return (int(w * 0.26), target_y)
+
+        return (int(w * 0.26), int(h * 0.36))
+
+    def detect_streamer_handle(self, frame: np.ndarray) -> Optional[str]:
+        """Extract the streamer's handle from the top-left header for reliable stream-change checks."""
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = roi_to_pixels(self.rois["streamer_header"], w, h)
+        crop = preprocess_for_ocr(frame[y1:y2, x1:x2], scale=2.0)
+        hits = self._run_ocr(crop)
+        for _box, txt, _score in hits:
+            cleaned = re.sub(r"[^a-z0-9_.]", "", txt.strip().lower())
+            if len(cleaned) < 3:
+                continue
+            if cleaned in ("follow", "following", "sponsored"):
+                continue
+            if re.fullmatch(r"[\d.]+", cleaned):
+                continue
+            return cleaned
+        return None
+
+    @staticmethod
+    def handles_match(handle_a: Optional[str], handle_b: Optional[str]) -> Optional[bool]:
+        """Return True if two handles refer to the same stream, None if either is unavailable."""
+        if not handle_a or not handle_b:
+            return None
+        if handle_a == handle_b:
+            return True
+        return SequenceMatcher(None, handle_a, handle_b).ratio() >= 0.80
+
+    def roi_diff(self, frame_a: np.ndarray, frame_b: np.ndarray, roi_name: str) -> float:
+        """Mean absolute grayscale difference inside a named ROI."""
+        if frame_a.shape != frame_b.shape:
+            return 255.0
+        h, w = frame_a.shape[:2]
+        x1, y1, x2, y2 = roi_to_pixels(self.rois[roi_name], w, h)
+        ga = cv2.cvtColor(frame_a[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+        gb = cv2.cvtColor(frame_b[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+        return float(np.mean(cv2.absdiff(ga, gb)))
+
+    @staticmethod
+    def _is_enter_text(norm: str) -> bool:
+        if "enter" in norm and ("giveaway" in norm or "givvy" in norm or "follow host" in norm):
+            return not VisionDetector._is_buyer_text(norm)
+        return False
+
+    @staticmethod
+    def _is_buyer_text(norm: str) -> bool:
+        return any(
+            tok in norm
+            for tok in ("how to enter", "buyer", "buy to enter", "purchase to enter", "must purchase")
+        )

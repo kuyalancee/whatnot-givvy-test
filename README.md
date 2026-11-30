@@ -1,4 +1,4 @@
-## whatnot bootleg givvy script test
+# whatnot bootleg givvy script test WIP
 
 **free stuff test**  
 - stay mode - stay on one stream   
@@ -17,6 +17,7 @@
 and `127.0.0.1:5555   device` exists
 
 ### dependencies:
+make a venv, then  
 ```powershell
 python -m pip install -r requirements.txt
 ```

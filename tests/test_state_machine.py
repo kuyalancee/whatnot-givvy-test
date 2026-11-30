@@ -1,0 +1,373 @@
+"""Deterministic unit tests for GiveawayStateMachine transitions and edge cases."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import List, Tuple
+
+import cv2
+import numpy as np
+import pytest
+import yaml
+
+from src.state_machine import BotState, GiveawayStateMachine, RunMode
+from src.vision import (
+    BannerDetection,
+    BannerStatus,
+    ModalAction,
+    ModalDetection,
+    PillDetection,
+    PillState,
+    VisionDetector,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class FakeClock:
+    def __init__(self, start: float = 100.0) -> None:
+        self.t = start
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, sec: float) -> None:
+        self.t += sec
+
+
+class FakeController:
+    def __init__(self, frame_shape: Tuple[int, int, int] = (951, 535, 3)) -> None:
+        self.taps: List[Tuple[int, int]] = []
+        self.swipes: List[Tuple[int, int, int, int, int]] = []
+        self.backs: int = 0
+        self.next_frame = np.zeros(frame_shape, dtype=np.uint8)
+
+    def screencap(self) -> np.ndarray:
+        return self.next_frame.copy()
+
+    def tap(self, x: int, y: int, jitter_px: int = 5) -> Tuple[int, int]:
+        self.taps.append((x, y))
+        return x, y
+
+    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 340) -> None:
+        self.swipes.append((x1, y1, x2, y2, duration_ms))
+
+    def back(self) -> None:
+        self.backs += 1
+
+
+class StubVision:
+    """Controllable VisionDetector stub for deterministic state-machine testing."""
+
+    def __init__(self, confirm_frames: int = 2) -> None:
+        from src.vision import FrameDebouncer
+
+        self.debouncer = FrameDebouncer(confirm_frames)
+        self.raw_pill = PillState.NONE
+        self.modal_action = ModalAction.NONE
+        self.banner_status = BannerStatus.NONE
+        self.ended_full = False
+        self.homepage_point = None
+        self.streamer_handle = None
+        self.video_diff = 10.0
+        self.header_diff = 10.0
+
+    def detect_pill(self, frame: np.ndarray, use_debouncer: bool = True) -> PillDetection:
+        conf = self.debouncer.update(self.raw_pill) if use_debouncer else self.raw_pill
+        return PillDetection(
+            raw_state=self.raw_pill,
+            confirmed_state=conf,
+            gift_score=0.85 if self.raw_pill == PillState.GIFT else 0.30,
+            check_score=0.90 if self.raw_pill == PillState.CHECKMARK else 0.30,
+            gift_center=(480, 140),
+            check_center=(480, 140),
+            roi_box=(385, 48, 530, 238),
+        )
+
+    def detect_enter_modal(self, frame: np.ndarray, allow_full_roi_fallback: bool = True) -> ModalDetection:
+        return ModalDetection(
+            action=self.modal_action,
+            button_center=(260, 200) if self.modal_action == ModalAction.ENTER_BUTTON else None,
+            button_box=(20, 180, 500, 220) if self.modal_action == ModalAction.ENTER_BUTTON else None,
+            ocr_texts=["Enter Giveaway"] if self.modal_action == ModalAction.ENTER_BUTTON else [],
+        )
+
+    def detect_banner_status(self, frame: np.ndarray) -> BannerDetection:
+        return BannerDetection(
+            status=self.banner_status,
+            ocr_texts=[],
+            roi_box=(10, 38, 524, 228),
+        )
+
+    def detect_stream_ended_full(self, frame: np.ndarray) -> bool:
+        return self.ended_full
+
+    def detect_homepage(self, frame: np.ndarray):
+        return self.homepage_point
+
+    def detect_streamer_handle(self, frame: np.ndarray):
+        return self.streamer_handle
+
+    def roi_diff(self, frame_a: np.ndarray, frame_b: np.ndarray, roi_name: str) -> float:
+        return self.header_diff if roi_name == "streamer_header" else self.video_diff
+
+
+@pytest.fixture
+def config() -> dict:
+    return yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+
+
+def test_no_giveaway_mode_timeouts(config: dict) -> None:
+    config["behavior"]["no_giveaway_timeout_hop_sec"] = 10.0
+    config["behavior"]["no_giveaway_timeout_stay_sec"] = 20.0
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    assert bot.mode == RunMode.HOP
+    bot.step()
+    assert bot.state == BotState.SCANNING
+
+    clock.advance(10.5)
+    bot.step()
+    assert bot.state == BotState.HOPPING
+
+    bot.step()
+    assert len(ctrl.swipes) == 1
+    assert bot.state == BotState.SCANNING
+
+    # In STAY mode, uses no_giveaway_timeout_stay_sec (20s) before hopping
+    bot.toggle_mode()
+    assert bot.mode == RunMode.STAY
+    clock.advance(12.0)
+    bot.step()
+    assert bot.state == BotState.SCANNING
+
+    clock.advance(8.5)
+    bot.step()
+    assert bot.state == BotState.HOPPING
+
+
+def test_gift_enter_checkmark_wait_and_330s_stall(config: dict) -> None:
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    # Two frames confirm gift -> taps pill -> ENTERING
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    assert bot.state == BotState.SCANNING
+    bot.step()
+    assert bot.state == BotState.ENTERING
+    assert ctrl.taps == [(480, 140)]
+
+    # Enter modal detected -> taps Enter Giveaway -> ENTERED_WAITING
+    vis.raw_pill = PillState.NONE
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    bot.step()
+    assert bot.state == BotState.ENTERED_WAITING
+    assert bot.stats.giveaways_entered == 1
+    assert ctrl.taps[-1] == (260, 200)
+
+    # Checkmark stays active for 300s -> still waiting
+    vis.raw_pill = PillState.CHECKMARK
+    clock.advance(300.0)
+    bot.step()
+    assert bot.state == BotState.ENTERED_WAITING
+
+    # Crosses 330s timeout -> assumed stalled -> HOPPING
+    clock.advance(31.0)
+    bot.step()
+    assert bot.state == BotState.HOPPING
+    assert bot.stats.stalls_recovered == 1
+
+
+def test_selecting_winner_grace_window_stay_vs_hop(config: dict) -> None:
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.STAY, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    # Already entered (checkmark confirmed)
+    vis.raw_pill = PillState.CHECKMARK
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERED_WAITING
+
+    # Selecting winner banner masks checkmark -> moves to VERIFYING_OUTCOME (does NOT hop away)
+    clock.advance(5.0)
+    vis.raw_pill = PillState.NONE
+    vis.banner_status = BannerStatus.SELECTING_WINNER
+    bot.step()
+    assert bot.state == BotState.VERIFYING_OUTCOME
+    assert len(ctrl.swipes) == 0
+
+    # Winner announced in STAY mode -> returns to SCANNING after brief display
+    vis.banner_status = BannerStatus.GIVEAWAY_WINNER
+    clock.advance(4.5)
+    bot.step()
+    assert bot.state == BotState.SCANNING
+
+    # Now toggle live to HOP mode and repeat winner announcement
+    new_mode = bot.toggle_mode()
+    assert new_mode == RunMode.HOP
+    vis.banner_status = BannerStatus.NONE
+    vis.raw_pill = PillState.CHECKMARK
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERED_WAITING
+
+    clock.advance(3.0)
+    vis.raw_pill = PillState.NONE
+    vis.banner_status = BannerStatus.GIVEAWAY_WINNER
+    bot.step()
+    assert bot.state == BotState.VERIFYING_OUTCOME
+    bot.step()
+    assert bot.state == BotState.HOPPING
+
+
+def test_verifying_outcome_does_not_bounce_back_on_stale_checkmark_debouncer(config: dict) -> None:
+    """Regression: stale CHECKMARK in debouncer must not bounce VERIFYING_OUTCOME back to ENTERED_WAITING."""
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    # Enter waiting with confirmed checkmark (2 frames in ENTERED_WAITING so debouncer holds CHECKMARK)
+    vis.raw_pill = PillState.CHECKMARK
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERED_WAITING
+    bot.step()
+    bot.step()
+
+    # Banner appears while debouncer still has [CHECKMARK, CHECKMARK]
+    clock.advance(2.0)
+    vis.banner_status = BannerStatus.SELECTING_WINNER
+    bot.step()
+    assert bot.state == BotState.VERIFYING_OUTCOME
+
+    # Next tick: checkmark is now gone (covered by banner), must stay in VERIFYING_OUTCOME
+    vis.raw_pill = PillState.NONE
+    bot.step()
+    assert bot.state == BotState.VERIFYING_OUTCOME
+
+    # Winner announced -> must hop cleanly
+    vis.banner_status = BannerStatus.GIVEAWAY_WINNER
+    bot.step()
+    assert bot.state == BotState.HOPPING
+    assert len(ctrl.swipes) == 0  # HOPPING executes on next tick or immediately
+    bot.step()
+    assert len(ctrl.swipes) == 1
+
+
+def test_buyer_giveaway_skips_and_hops(config: dict) -> None:
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERING
+
+    vis.raw_pill = PillState.NONE
+    vis.modal_action = ModalAction.BUYER_ONLY
+    bot.step()
+    assert ctrl.backs == 0
+    assert bot.stats.buyer_giveaways_skipped == 1
+    assert len(ctrl.swipes) == 1
+    assert bot.state == BotState.SCANNING
+
+
+def test_open_buyer_modal_in_scanning_skips_immediately(config: dict) -> None:
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    vis.raw_pill = PillState.NONE
+    vis.modal_action = ModalAction.BUYER_ONLY
+    clock.advance(1.6)
+    bot.step()
+    assert bot.stats.buyer_giveaways_skipped == 1
+    assert len(ctrl.swipes) == 1
+    assert bot.state == BotState.SCANNING
+
+
+def test_scanning_in_hop_mode_skips_just_announced_winner(config: dict) -> None:
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    vis.banner_status = BannerStatus.GIVEAWAY_WINNER
+    bot.step()
+    assert len(ctrl.swipes) == 1
+    assert bot.state == BotState.SCANNING
+
+
+def test_random_up_down_after_2_hops_and_dead_up_recovery(config: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    # Even if random always favors UP (0.0 < 0.5), the first 2 hops must go DOWN
+    monkeypatch.setattr("src.state_machine.random.random", lambda: 0.1)
+    bot._handle_hopping(ctrl.screencap())
+    assert ctrl.swipes[-1][1] > ctrl.swipes[-1][3]
+    assert bot._hop_direction == "down"
+
+    bot._handle_hopping(ctrl.screencap())
+    assert ctrl.swipes[-1][1] > ctrl.swipes[-1][3]
+    # After 2 hops down, random=0.1 selects UP
+    assert bot._hop_direction == "up"
+
+    # Next hop goes UP (start_y < end_y)
+    bot._handle_hopping(ctrl.screencap())
+    assert ctrl.swipes[-1][1] < ctrl.swipes[-1][3]
+
+    # 3 consecutive dead hops while going UP -> forces DOWN
+    bot._hop_direction = "up"
+    for _ in range(3):
+        bot._pending_hop_dead = True
+        bot._advance_ping_pong()
+    assert bot._hop_direction == "down"
+
+
+def test_homepage_recovery_taps_first_stream(config: dict) -> None:
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    vis.homepage_point = (140, 340)
+    bot.step()
+    assert ctrl.taps == [(140, 340)]
+    assert bot.state == BotState.SCANNING
+    assert bot.stats.streams_visited == 2
+
+
+def test_hopping_up_detects_top_of_feed_by_matching_streamer_handle(config: dict) -> None:
+    """Even when video motion makes header_diff > threshold, matching handle detects top-of-feed."""
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    vis.header_diff = 18.0  # Simulate moving live video behind the transparent header
+    vis.streamer_handle = "redlinepulls"
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    bot._hop_direction = "up"
+    bot._hops_in_direction = 3
+    bot._handle_hopping(ctrl.screencap())
+
+    # First swipe was UP, handle stayed 'redlinepulls', so it must immediately swipe DOWN
+    assert len(ctrl.swipes) == 2
+    assert ctrl.swipes[0][1] < ctrl.swipes[0][3]  # UP
+    assert ctrl.swipes[1][1] > ctrl.swipes[1][3]  # corrective DOWN
+    assert bot._hop_direction == "down"
+    assert bot._hops_in_direction == 1

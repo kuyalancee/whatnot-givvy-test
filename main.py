@@ -1,0 +1,233 @@
+"""CLI entrypoint for the Whatnot BlueStacks giveaway automation."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import yaml
+
+from src.adb_client import AdbClient, AdbError
+from src.bluestacks_window import find_bluestacks_window
+from src.debug_overlay import DebugOverlay
+from src.state_machine import GiveawayStateMachine, RunMode, StepSnapshot
+from src.vision import VisionDetector
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - Windows only
+    msvcrt = None  # type: ignore
+
+
+class AsyncFrameGrabber:
+    """Continuously captures ADB frames on a background thread for smoother debug FPS."""
+
+    def __init__(self, adb_path: str, serial: str) -> None:
+        self._adb = AdbClient(adb_path, serial)
+        self._lock = threading.Lock()
+        self._new_frame_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._latest_frame: Optional[np.ndarray] = None
+        self._latest_started_at: float = 0.0
+        self._seq: int = 0
+        self._last_error: Optional[Exception] = None
+        self._thread = threading.Thread(target=self._run, name="AdbFrameGrabber", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._new_frame_event.set()
+        self._thread.join(timeout=2.0)
+
+    def _run(self) -> None:
+        while not self._stop_event.is_set():
+            started_at = time.monotonic()
+            try:
+                frame = self._adb.screencap()
+            except Exception as exc:  # pragma: no cover - runtime ADB recovery
+                with self._lock:
+                    self._last_error = exc
+                time.sleep(0.25)
+                continue
+
+            with self._lock:
+                self._latest_frame = frame
+                self._latest_started_at = started_at
+                self._seq += 1
+                self._last_error = None
+                self._new_frame_event.set()
+
+    def get_frame(self, last_seq: int, min_started_at: float, timeout_sec: float = 2.0) -> tuple[np.ndarray, int]:
+        """Wait for a frame strictly newer than `last_seq` and captured after `min_started_at`."""
+        deadline = time.monotonic() + timeout_sec
+        while not self._stop_event.is_set():
+            with self._lock:
+                if (
+                    self._latest_frame is not None
+                    and self._seq != last_seq
+                    and self._latest_started_at >= min_started_at
+                ):
+                    return self._latest_frame, self._seq
+                err = self._last_error
+                self._new_frame_event.clear()
+
+            if err is not None and time.monotonic() >= deadline:
+                raise err
+            remaining = max(0.01, min(0.05, deadline - time.monotonic()))
+            self._new_frame_event.wait(timeout=remaining)
+            if time.monotonic() >= deadline:
+                with self._lock:
+                    if self._latest_frame is not None:
+                        return self._latest_frame, self._seq
+                raise AdbError("Timed out waiting for ADB frame capture.")
+        raise AdbError("Frame grabber stopped.")
+
+
+def _poll_console_hotkey() -> Optional[str]:
+    if msvcrt is None or not msvcrt.kbhit():
+        return None
+    ch = msvcrt.getwch().lower()
+    if ch == "m":
+        return "toggle"
+    if ch == "p":
+        return "pause"
+    if ch == "q":
+        return "quit"
+    return None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Whatnot BlueStacks Giveaway Automation (ADB + OpenCV)")
+    parser.add_argument("--config", default="config.yaml", help="Path to config.yaml")
+    parser.add_argument("--mode", choices=["stay", "hop"], default=None, help="Initial mode (default from config.yaml)")
+    parser.add_argument("--debug", action="store_true", help="Show live OpenCV debug overlay window")
+    parser.add_argument("--dry-run", action="store_true", help="Detect and log without sending taps or swipes")
+    args = parser.parse_args()
+
+    cfg_path = Path(args.config)
+    config = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+
+    log_cfg = config.get("logging", {})
+    logging.basicConfig(
+        level=getattr(logging, str(log_cfg.get("level", "INFO")).upper(), logging.INFO),
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    logger = logging.getLogger("main")
+
+    bs_cfg = config["bluestacks"]
+    bs_win = find_bluestacks_window(bs_cfg.get("window_title", "WHATNOT GIVVY FARM"))
+    if bs_win is not None:
+        logger.info(
+            "Found BlueStacks window '%s' (%dx%d at %d,%d%s)",
+            bs_win.title,
+            bs_win.window_width,
+            bs_win.window_height,
+            bs_win.window_left,
+            bs_win.window_top,
+            ", MINIMIZED" if bs_win.is_minimized else "",
+        )
+        if bs_win.is_minimized:
+            logger.warning("BlueStacks is minimized; restore it if Android rendering pauses while minimized.")
+    else:
+        logger.warning("BlueStacks window not matched by title; continuing via ADB directly.")
+
+    adb = AdbClient(bs_cfg["adb_path"], bs_cfg["adb_serial"])
+    try:
+        adb.ensure_connected()
+        adb.get_screen_size()
+    except AdbError as exc:
+        logger.error("%s", exc)
+        return 1
+
+    vision = VisionDetector(config)
+    init_mode = RunMode(args.mode) if args.mode else None
+    bot = GiveawayStateMachine(adb, vision, config, mode=init_mode, dry_run=args.dry_run)
+
+    overlay: Optional[DebugOverlay] = None
+    if args.debug:
+        overlay = DebugOverlay(
+            save_debug_frames=bool(log_cfg.get("save_debug_frames", False)),
+            debug_frames_dir=str(log_cfg.get("debug_frames_dir", "logs/debug_frames")),
+            bs_window=bs_win,
+        )
+
+    grabber = AsyncFrameGrabber(bs_cfg["adb_path"], bs_cfg["adb_serial"])
+    grabber.start()
+
+    poll_interval = float(config["behavior"].get("poll_interval_sec", 0.15))
+    paused = False
+    last_seq = 0
+    logger.info(
+        "Started Whatnot Giveaway Bot | mode=%s | dry_run=%s | Hotkeys: [m]=toggle stay/hop, [p]=pause, [q]=quit",
+        bot.mode.value.upper(),
+        args.dry_run,
+    )
+
+    try:
+        while True:
+            t0 = time.monotonic()
+            frame, last_seq = grabber.get_frame(last_seq=last_seq, min_started_at=bot.last_input_at)
+            if not paused:
+                snap = bot.step(frame)
+            else:
+                snap = StepSnapshot(
+                    state=bot.state,
+                    mode=bot.mode,
+                    state_elapsed_sec=time.monotonic() - bot.state_entered_at,
+                    pill=vision.detect_pill(frame, use_debouncer=False),
+                    modal=None,
+                    banner=None,
+                    last_action="PAUSED",
+                    stats=bot.stats,
+                )
+
+            cmd = None
+            if overlay is not None:
+                cmd = overlay.render(frame, snap, config["vision"]["rois"], paused=paused)
+            if cmd is None:
+                cmd = _poll_console_hotkey()
+
+            if cmd == "toggle":
+                new_mode = bot.toggle_mode()
+                print(f"\n>>> Runtime mode switched to: {new_mode.value.upper()} <<<")
+            elif cmd == "pause":
+                paused = not paused
+                logger.info("Bot %s", "PAUSED" if paused else "RESUMED")
+            elif cmd == "quit":
+                logger.info("Quit hotkey pressed.")
+                break
+
+            # In --debug mode, let the background capture thread pace frames without extra forced sleep
+            if overlay is None:
+                elapsed = time.monotonic() - t0
+                sleep_for = poll_interval - elapsed
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
+
+    except KeyboardInterrupt:
+        logger.info("Interrupted by Ctrl+C.")
+    finally:
+        grabber.stop()
+        if overlay is not None:
+            overlay.close()
+        logger.info(
+            "Session summary: streams=%d, entered=%d, buyer_skipped=%d, ended_skipped=%d, stalls=%d",
+            bot.stats.streams_visited,
+            bot.stats.giveaways_entered,
+            bot.stats.buyer_giveaways_skipped,
+            bot.stats.ended_streams_skipped,
+            bot.stats.stalls_recovered,
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

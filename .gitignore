@@ -1,0 +1,53 @@
+# Personal notes / vault
+# Personal notes / vault
+kb_vault/
+
+# Python caches & artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Runtime logs & debug frame dumps
+logs/
+refs/native/native_full_screen.png
+
+# Secrets / local env
+.env
+.env.*
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Python caches & artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Runtime logs & debug frame dumps
+logs/
+refs/native/native_full_screen.png
+
+# Secrets / local env
+.env
+.env.*
+
+# OS metadata
+.DS_Store
+Thumbs.db

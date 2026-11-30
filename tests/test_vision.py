@@ -1,0 +1,147 @@
+"""Offline vision & OCR tests against all reference screenshots in refs/."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import pytest
+import yaml
+
+from src.vision import (
+    BannerStatus,
+    ModalAction,
+    PillState,
+    VisionDetector,
+    crop_bluestacks_screenshot,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture(scope="module")
+def detector() -> VisionDetector:
+    cfg = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+    return VisionDetector(cfg)
+
+
+def _load_viewport(filename: str):
+    img = cv2.imread(str(ROOT / "refs" / filename))
+    assert img is not None, f"Missing ref image: {filename}"
+    return crop_bluestacks_screenshot(img)
+
+
+@pytest.mark.parametrize(
+    "filename,expected",
+    [
+        ("unentered_whole_screen.png", PillState.GIFT),
+        ("gift_card_unentered_whole_screen.png", PillState.GIFT),
+        ("entered_whole_screen.png", PillState.CHECKMARK),
+        ("gift_card_entered_whole_screen.png", PillState.CHECKMARK),
+        ("no_giveaways_running.png", PillState.NONE),
+        ("selecting_winner.png", PillState.NONE),
+        ("giveaway_winner.png", PillState.NONE),
+        ("enter_giveaway_whole_screen.png", PillState.NONE),
+        ("unfollowed_host_unentered_giveaway.png", PillState.NONE),
+        ("gift_card_enter_whole_screen.png", PillState.NONE),
+        ("buyers_giveaway_whole_screen.png", PillState.NONE),
+        ("homepage.png", PillState.NONE),
+    ],
+)
+def test_pill_detection_across_all_refs(detector: VisionDetector, filename: str, expected: PillState) -> None:
+    detector.debouncer.reset()
+    frame = _load_viewport(filename)
+    det = detector.detect_pill(frame, use_debouncer=False)
+    assert det.raw_state == expected, (
+        f"{filename}: expected {expected}, got {det.raw_state} "
+        f"(gift={det.gift_score:.3f}, check={det.check_score:.3f})"
+    )
+
+
+def test_debouncer_requires_confirm_frames(detector: VisionDetector) -> None:
+    detector.debouncer.reset()
+    unentered = _load_viewport("unentered_whole_screen.png")
+    none_img = _load_viewport("no_giveaways_running.png")
+
+    d1 = detector.detect_pill(unentered, use_debouncer=True)
+    assert d1.raw_state == PillState.GIFT
+    assert d1.confirmed_state == PillState.NONE  # 1 frame not confirmed yet
+
+    d2 = detector.detect_pill(unentered, use_debouncer=True)
+    assert d2.confirmed_state == PillState.GIFT  # 2nd consecutive frame confirms
+
+    d3 = detector.detect_pill(none_img, use_debouncer=True)
+    assert d3.confirmed_state == PillState.GIFT  # Single blip doesn't clear confirmed state
+
+
+@pytest.mark.parametrize(
+    "filename,min_y_ratio,max_y_ratio",
+    [
+        ("enter_giveaway_whole_screen.png", 0.10, 0.25),
+        ("unfollowed_host_unentered_giveaway.png", 0.10, 0.25),
+        ("gift_card_enter_whole_screen.png", 0.24, 0.42),
+    ],
+)
+def test_enter_modal_detection(
+    detector: VisionDetector,
+    filename: str,
+    min_y_ratio: float,
+    max_y_ratio: float,
+) -> None:
+    frame = _load_viewport(filename)
+    modal = detector.detect_enter_modal(frame)
+    assert modal.action == ModalAction.ENTER_BUTTON, f"{filename}: got {modal}"
+    assert modal.button_center is not None
+    y_ratio = modal.button_center[1] / float(frame.shape[0])
+    assert min_y_ratio <= y_ratio <= max_y_ratio, f"{filename}: y_ratio={y_ratio:.3f}"
+
+
+def test_banner_ocr_selecting_and_winner(detector: VisionDetector) -> None:
+    sel = detector.detect_banner_status(_load_viewport("selecting_winner.png"))
+    assert sel.status == BannerStatus.SELECTING_WINNER, f"Got {sel}"
+
+    win = detector.detect_banner_status(_load_viewport("giveaway_winner.png"))
+    assert win.status == BannerStatus.GIVEAWAY_WINNER, f"Got {win}"
+
+    none_b = detector.detect_banner_status(_load_viewport("no_giveaways_running.png"))
+    assert none_b.status == BannerStatus.NONE, f"Got {none_b}"
+
+
+def test_buyers_giveaway_how_to_enter_detection(detector: VisionDetector) -> None:
+    frame = _load_viewport("buyers_giveaway_whole_screen.png")
+    modal = detector.detect_enter_modal(frame, allow_full_roi_fallback=False)
+    assert modal.action == ModalAction.BUYER_ONLY, f"Got {modal}"
+
+    none_frame = _load_viewport("no_giveaways_running.png")
+    assert detector.detect_enter_modal(none_frame, allow_full_roi_fallback=False).action == ModalAction.NONE
+
+
+def test_homepage_detector_ignores_live_streams(detector: VisionDetector) -> None:
+    assert detector.detect_homepage(_load_viewport("unentered_whole_screen.png")) is None
+    assert detector.detect_homepage(_load_viewport("no_giveaways_running.png")) is None
+
+
+def test_homepage_detector_finds_first_stream(detector: VisionDetector) -> None:
+    frame = _load_viewport("homepage.png")
+    pt = detector.detect_homepage(frame)
+    assert pt is not None
+    h, w = frame.shape[:2]
+    assert int(w * 0.10) <= pt[0] <= int(w * 0.42)
+    assert int(h * 0.25) <= pt[1] <= int(h * 0.55)
+
+
+@pytest.mark.parametrize(
+    "filename,expected_handle",
+    [
+        ("unentered_whole_screen.png", "endless_one_piece"),
+        ("entered_whole_screen.png", "endless_one_piece"),
+        ("giveaway_winner.png", "redlinepulls"),
+        ("buyers_giveaway_whole_screen.png", "redlinepulls"),
+        ("gift_card_enter_whole_screen.png", "sumosell"),
+        ("selecting_winner.png", "fishbankstcg"),
+    ],
+)
+def test_detect_streamer_handle(detector: VisionDetector, filename: str, expected_handle: str) -> None:
+    frame = _load_viewport(filename)
+    handle = detector.detect_streamer_handle(frame)
+    assert handle == expected_handle, f"{filename}: got {handle!r}"

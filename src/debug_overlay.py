@@ -16,7 +16,7 @@ from src.vision import PillState, roi_to_pixels
 class DebugOverlay:
     """Renders annotated frames in a separate window without touching BlueStacks input."""
 
-    WINDOW_NAME = "Whatnot Givvy Bot - Debug"
+    WINDOW_NAME = "WN GIVVY FARM - DEBUG"
 
     def __init__(
         self,

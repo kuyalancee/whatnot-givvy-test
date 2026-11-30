@@ -19,8 +19,8 @@ behavior:
   outcome_verify_sec: 14.0
   # Seconds of unchanged video frames before treating stream as frozen/ended
   stale_frame_timeout_sec: 20.0
-  # Polling cadence in seconds (lower = tighter sync between BlueStacks and debug window)
-  poll_interval_sec: 0.15
+  # Polling cadence & screencap pacing in seconds
+  poll_interval_sec: 0.25
   # In HOP mode, after at least N hops down, randomly choose UP vs DOWN on each hop
   min_down_hops_before_random: 2
   random_up_chance: 0.50

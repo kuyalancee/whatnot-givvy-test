@@ -8,6 +8,7 @@ import re
 import socket
 import struct
 import subprocess
+import threading
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -39,6 +40,7 @@ class AdbClient:
         self._screen_size: Optional[ScreenSize] = None
         self._raw_supported: Optional[bool] = None
         self._socket_ok: bool = True
+        self._capture_lock = threading.Lock()
 
     def _run(self, *args: str, binary: bool = False) -> subprocess.CompletedProcess:
         cmd = [self.adb_path, "-s", self.serial, *args]
@@ -111,15 +113,16 @@ class AdbClient:
 
     def screencap(self) -> np.ndarray:
         """Capture the Android framebuffer directly into a BGR OpenCV array."""
-        if self._raw_supported is not False:
-            raw_frame = self._try_raw_screencap()
-            if raw_frame is not None:
-                self._raw_supported = True
-                return raw_frame
-            if self._raw_supported is None:
-                self._raw_supported = False
-                logger.info("Raw screencap unavailable; using PNG screencap.")
-        return self._png_screencap()
+        with self._capture_lock:
+            if self._raw_supported is not False:
+                raw_frame = self._try_raw_screencap()
+                if raw_frame is not None:
+                    self._raw_supported = True
+                    return raw_frame
+                if self._raw_supported is None:
+                    self._raw_supported = False
+                    logger.info("Raw screencap unavailable; using PNG screencap.")
+            return self._png_screencap()
 
     def _exec_adb_socket(self, service: str) -> Optional[bytes]:
         """Fast direct TCP call to local ADB daemon (127.0.0.1:5037) avoiding subprocess spawn."""

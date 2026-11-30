@@ -25,10 +25,17 @@ except ImportError:  # pragma: no cover - Windows only
 
 
 class AsyncFrameGrabber:
-    """Continuously captures ADB frames on a background thread for smoother debug FPS."""
+    """Continuously captures ADB frames on a background thread with serialization and pacing."""
 
-    def __init__(self, adb_path: str, serial: str) -> None:
-        self._adb = AdbClient(adb_path, serial)
+    def __init__(
+        self,
+        adb_path: str = "",
+        serial: str = "127.0.0.1:5555",
+        adb_client: Optional[AdbClient] = None,
+        min_interval_sec: float = 0.25,
+    ) -> None:
+        self._adb = adb_client if adb_client is not None else AdbClient(adb_path, serial)
+        self._min_interval_sec = max(0.0, float(min_interval_sec))
         self._lock = threading.Lock()
         self._new_frame_event = threading.Event()
         self._stop_event = threading.Event()
@@ -54,7 +61,7 @@ class AsyncFrameGrabber:
             except Exception as exc:  # pragma: no cover - runtime ADB recovery
                 with self._lock:
                     self._last_error = exc
-                time.sleep(0.25)
+                self._stop_event.wait(0.5)
                 continue
 
             with self._lock:
@@ -63,6 +70,12 @@ class AsyncFrameGrabber:
                 self._seq += 1
                 self._last_error = None
                 self._new_frame_event.set()
+
+            if self._min_interval_sec > 0.0:
+                elapsed = time.monotonic() - started_at
+                remaining = self._min_interval_sec - elapsed
+                if remaining > 0.0:
+                    self._stop_event.wait(remaining)
 
     def get_frame(self, last_seq: int, min_started_at: float, timeout_sec: float = 2.0) -> tuple[np.ndarray, int]:
         """Wait for a frame strictly newer than `last_seq` and captured after `min_started_at`."""
@@ -159,12 +172,13 @@ def main() -> int:
             bs_window=bs_win,
         )
 
-    grabber = AsyncFrameGrabber(bs_cfg["adb_path"], bs_cfg["adb_serial"])
+    poll_interval = float(config["behavior"].get("poll_interval_sec", 0.25))
+    grabber = AsyncFrameGrabber(adb_client=adb, min_interval_sec=poll_interval)
     grabber.start()
 
-    poll_interval = float(config["behavior"].get("poll_interval_sec", 0.15))
     paused = False
     last_seq = 0
+    consecutive_adb_errors = 0
     logger.info(
         "Started Whatnot Giveaway Bot | mode=%s | dry_run=%s | Hotkeys: [m]=toggle stay/hop, [p]=pause, [q]=quit",
         bot.mode.value.upper(),
@@ -189,13 +203,18 @@ def main() -> int:
                         last_action="PAUSED",
                         stats=bot.stats,
                     )
+                consecutive_adb_errors = 0
             except AdbError as exc:
-                logger.warning("Transient ADB error (%s); attempting reconnect...", exc)
+                consecutive_adb_errors += 1
+                backoff = min(10.0, float(consecutive_adb_errors))
+                logger.warning("Transient ADB error (%s); attempting reconnect in %.0fs...", exc, backoff)
+                if consecutive_adb_errors == 3:
+                    logger.error("BlueStacks ADB disconnected repeatedly — emulator may have frozen or crashed.")
                 try:
                     adb.ensure_connected()
                 except AdbError:
                     pass
-                time.sleep(1.0)
+                time.sleep(backoff)
                 continue
 
             cmd = None

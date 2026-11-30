@@ -51,6 +51,7 @@ class BotStats:
     streams_visited: int = 1
     giveaways_entered: int = 0
     buyer_giveaways_skipped: int = 0
+    region_restricted_skipped: int = 0
     stalls_recovered: int = 0
     ended_streams_skipped: int = 0
 
@@ -267,11 +268,8 @@ class GiveawayStateMachine:
             self._last_modal_check_at = now
             modal = self.vision.detect_enter_modal(frame, allow_full_roi_fallback=False)
             self._last_modal_detect = modal
-            if modal.action == ModalAction.BUYER_ONLY:
-                self.stats.buyer_giveaways_skipped += 1
-                self._pending_hop_dead = True
-                self._transition(BotState.HOPPING, "Buyer's giveaway ('How to Enter') open -> hopping")
-                self._handle_hopping(frame)
+            if modal.action in (ModalAction.BUYER_ONLY, ModalAction.REGION_RESTRICTED):
+                self._skip_ineligible_stream(frame, modal.action)
                 return
             if modal.action == ModalAction.ENTER_BUTTON:
                 self._transition(BotState.ENTERING, "Open Enter Giveaway modal detected")
@@ -288,6 +286,18 @@ class GiveawayStateMachine:
         if state_elapsed >= no_givvy_timeout:
             self._pending_hop_dead = True
             self._transition(BotState.HOPPING, f"No giveaway for {no_givvy_timeout:.0f}s")
+
+    def _skip_ineligible_stream(self, frame: np.ndarray, action: ModalAction) -> None:
+        """Record an ineligible giveaway and swipe directly to the next stream without KEYCODE_BACK."""
+        if action == ModalAction.REGION_RESTRICTED:
+            self.stats.region_restricted_skipped += 1
+            reason = "Region-restricted giveaway ('Only Giveaway') skipped -> hopping"
+        else:
+            self.stats.buyer_giveaways_skipped += 1
+            reason = "Buyer's giveaway ('How to Enter') skipped -> hopping"
+        self._pending_hop_dead = True
+        self._transition(BotState.HOPPING, reason)
+        self._handle_hopping(frame)
 
     def _handle_entering(self, frame: np.ndarray, pill: PillDetection) -> None:
         # If checkmark already appeared (e.g. instant transition), treat as entered
@@ -313,12 +323,8 @@ class GiveawayStateMachine:
             self._transition(BotState.ENTERED_WAITING, f"Entered giveaway{title_note} at {tapped}")
             return
 
-        if modal.action == ModalAction.BUYER_ONLY:
-            self.stats.buyer_giveaways_skipped += 1
-            self._pending_hop_dead = True
-            # Do NOT press KEYCODE_BACK (it exits the stream to the Whatnot homepage); swipe immediately instead
-            self._transition(BotState.HOPPING, "Buyer's giveaway ('How to Enter') skipped -> hopping")
-            self._handle_hopping(frame)
+        if modal.action in (ModalAction.BUYER_ONLY, ModalAction.REGION_RESTRICTED):
+            self._skip_ineligible_stream(frame, modal.action)
             return
 
         # Modal timeout (~4.5s) -> tap neutral center video to collapse overlay without leaving stream

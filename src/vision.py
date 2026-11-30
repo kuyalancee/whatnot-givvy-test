@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import re
 from collections import deque
@@ -27,6 +28,7 @@ class ModalAction(str, Enum):
     NONE = "none"
     ENTER_BUTTON = "enter_button"
     BUYER_ONLY = "buyer_only"
+    REGION_RESTRICTED = "region_restricted"
 
 
 class BannerStatus(str, Enum):
@@ -218,13 +220,39 @@ class VisionDetector:
     @property
     def ocr(self):
         if self._ocr_engine is None:
+            import onnxruntime as ort
             from rapidocr_onnxruntime import RapidOCR
 
-            self._ocr_engine = RapidOCR()
+            # Cap longest side (prevents 736x3424 ConvTranspose spikes) and limit ORT threads/RAM
+            orig_session = ort.InferenceSession
+
+            def _lean_session(path, sess_options=None, providers=None, **kwargs):
+                opts = sess_options or ort.SessionOptions()
+                opts.intra_op_num_threads = 2
+                opts.inter_op_num_threads = 1
+                opts.enable_mem_pattern = False
+                return orig_session(path, sess_options=opts, providers=providers, **kwargs)
+
+            ort.InferenceSession = _lean_session
+            try:
+                self._ocr_engine = RapidOCR(
+                    det_model_path=None,
+                    det_limit_type="max",
+                    det_limit_side_len=960,
+                    use_angle_cls=False,
+                )
+            finally:
+                ort.InferenceSession = orig_session
         return self._ocr_engine
 
     def _run_ocr(self, bgr: np.ndarray) -> List[Tuple[List[List[float]], str, float]]:
-        result, _ = self.ocr(bgr)
+        try:
+            result, _ = self.ocr(bgr)
+        except Exception as exc:
+            logger.warning("RapidOCR inference failed (%s); resetting OCR session.", exc)
+            self._ocr_engine = None
+            gc.collect()
+            return []
         if not result:
             return []
         return result
@@ -306,6 +334,13 @@ class VisionDetector:
             cx2 = min(roi_w, bx + bw + pad)
             cy2 = min(roi_h, by + bh + pad)
             crop = roi[cy1:cy2, cx1:cx2]
+            # Trim blank white capsule margins horizontally so text isn't squished by Rec
+            gray_cap = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            ink_cols = np.where(np.min(gray_cap, axis=0) < 150)[0]
+            if len(ink_cols) > 0:
+                tx1 = max(0, int(ink_cols[0]) - 14)
+                tx2 = min(crop.shape[1], int(ink_cols[-1]) + 15)
+                crop = crop[:, tx1:tx2]
             upscaled = cv2.resize(crop, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
             ocr_hits = self._run_ocr(upscaled)
             joined = " ".join(txt for _, txt, _ in ocr_hits).strip()
@@ -325,6 +360,13 @@ class VisionDetector:
             if self._is_buyer_text(norm):
                 return ModalDetection(
                     action=ModalAction.BUYER_ONLY,
+                    button_center=None,
+                    button_box=(x1 + bx, y1 + by, x1 + bx + bw, y1 + by + bh),
+                    ocr_texts=all_texts,
+                )
+            if self._is_region_restricted_text(norm):
+                return ModalDetection(
+                    action=ModalAction.REGION_RESTRICTED,
                     button_center=None,
                     button_box=(x1 + bx, y1 + by, x1 + bx + bw, y1 + by + bh),
                     ocr_texts=all_texts,
@@ -366,6 +408,14 @@ class VisionDetector:
             if self._is_buyer_text(norm):
                 return ModalDetection(
                     action=ModalAction.BUYER_ONLY,
+                    button_center=None,
+                    button_box=None,
+                    ocr_texts=all_texts,
+                    title_guess=title_guess,
+                )
+            if self._is_region_restricted_text(norm):
+                return ModalDetection(
+                    action=ModalAction.REGION_RESTRICTED,
                     button_center=None,
                     button_box=None,
                     ocr_texts=all_texts,
@@ -509,12 +559,24 @@ class VisionDetector:
     @staticmethod
     def _is_enter_text(norm: str) -> bool:
         if "enter" in norm and ("giveaway" in norm or "givvy" in norm or "follow host" in norm):
-            return not VisionDetector._is_buyer_text(norm)
+            return (
+                not VisionDetector._is_buyer_text(norm)
+                and not VisionDetector._is_region_restricted_text(norm)
+            )
         return False
 
     @staticmethod
     def _is_buyer_text(norm: str) -> bool:
+        compact = norm.replace(" ", "")
         return any(
-            tok in norm
-            for tok in ("how to enter", "buyer", "buy to enter", "purchase to enter", "must purchase")
+            tok in compact
+            for tok in ("howtoenter", "buyer", "buytoenter", "purchasetoenter", "mustpurchase")
+        )
+
+    @staticmethod
+    def _is_region_restricted_text(norm: str) -> bool:
+        compact = norm.replace(" ", "")
+        return any(
+            tok in compact
+            for tok in ("onlygiveaway", "onlygivvy", "notavailableinyour", "regionrestricted")
         )

@@ -283,6 +283,26 @@ def test_buyer_giveaway_skips_and_hops(config: dict) -> None:
     assert bot.state == BotState.SCANNING
 
 
+def test_region_restricted_giveaway_skips_and_hops(config: dict) -> None:
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERING
+
+    vis.raw_pill = PillState.NONE
+    vis.modal_action = ModalAction.REGION_RESTRICTED
+    bot.step()
+    assert ctrl.backs == 0
+    assert bot.stats.region_restricted_skipped == 1
+    assert len(ctrl.swipes) == 1
+    assert bot.state == BotState.SCANNING
+
+
 def test_open_buyer_modal_in_scanning_skips_immediately(config: dict) -> None:
     clock = FakeClock()
     ctrl = FakeController()

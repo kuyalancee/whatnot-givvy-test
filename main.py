@@ -174,20 +174,29 @@ def main() -> int:
     try:
         while True:
             t0 = time.monotonic()
-            frame, last_seq = grabber.get_frame(last_seq=last_seq, min_started_at=bot.last_input_at)
-            if not paused:
-                snap = bot.step(frame)
-            else:
-                snap = StepSnapshot(
-                    state=bot.state,
-                    mode=bot.mode,
-                    state_elapsed_sec=time.monotonic() - bot.state_entered_at,
-                    pill=vision.detect_pill(frame, use_debouncer=False),
-                    modal=None,
-                    banner=None,
-                    last_action="PAUSED",
-                    stats=bot.stats,
-                )
+            try:
+                frame, last_seq = grabber.get_frame(last_seq=last_seq, min_started_at=bot.last_input_at)
+                if not paused:
+                    snap = bot.step(frame)
+                else:
+                    snap = StepSnapshot(
+                        state=bot.state,
+                        mode=bot.mode,
+                        state_elapsed_sec=time.monotonic() - bot.state_entered_at,
+                        pill=vision.detect_pill(frame, use_debouncer=False),
+                        modal=None,
+                        banner=None,
+                        last_action="PAUSED",
+                        stats=bot.stats,
+                    )
+            except AdbError as exc:
+                logger.warning("Transient ADB error (%s); attempting reconnect...", exc)
+                try:
+                    adb.ensure_connected()
+                except AdbError:
+                    pass
+                time.sleep(1.0)
+                continue
 
             cmd = None
             if overlay is not None:
@@ -219,10 +228,11 @@ def main() -> int:
         if overlay is not None:
             overlay.close()
         logger.info(
-            "Session summary: streams=%d, entered=%d, buyer_skipped=%d, ended_skipped=%d, stalls=%d",
+            "Session summary: streams=%d, entered=%d, buyer_skipped=%d, region_skipped=%d, ended_skipped=%d, stalls=%d",
             bot.stats.streams_visited,
             bot.stats.giveaways_entered,
             bot.stats.buyer_giveaways_skipped,
+            bot.stats.region_restricted_skipped,
             bot.stats.ended_streams_skipped,
             bot.stats.stalls_recovered,
         )

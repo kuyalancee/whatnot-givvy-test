@@ -45,6 +45,8 @@ def _load_viewport(filename: str):
         ("unfollowed_host_unentered_giveaway.png", PillState.NONE),
         ("gift_card_enter_whole_screen.png", PillState.NONE),
         ("buyers_giveaway_whole_screen.png", PillState.NONE),
+        ("region_restricted_giveaway.png", PillState.NONE),
+        ("gift_card_region_restricted_giveaway.png", PillState.NONE),
         ("homepage.png", PillState.NONE),
     ],
 )
@@ -116,6 +118,19 @@ def test_buyers_giveaway_how_to_enter_detection(detector: VisionDetector) -> Non
     assert detector.detect_enter_modal(none_frame, allow_full_roi_fallback=False).action == ModalAction.NONE
 
 
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "region_restricted_giveaway.png",
+        "gift_card_region_restricted_giveaway.png",
+    ],
+)
+def test_region_restricted_giveaway_detection(detector: VisionDetector, filename: str) -> None:
+    frame = _load_viewport(filename)
+    modal = detector.detect_enter_modal(frame)
+    assert modal.action == ModalAction.REGION_RESTRICTED, f"{filename}: got {modal}"
+
+
 def test_homepage_detector_ignores_live_streams(detector: VisionDetector) -> None:
     assert detector.detect_homepage(_load_viewport("unentered_whole_screen.png")) is None
     assert detector.detect_homepage(_load_viewport("no_giveaways_running.png")) is None
@@ -145,3 +160,18 @@ def test_detect_streamer_handle(detector: VisionDetector, filename: str, expecte
     frame = _load_viewport(filename)
     handle = detector.detect_streamer_handle(frame)
     assert handle == expected_handle, f"{filename}: got {handle!r}"
+
+
+def test_run_ocr_recovers_after_inference_error(detector: VisionDetector) -> None:
+    class BrokenOcr:
+        def __call__(self, _img):
+            raise RuntimeError("ONNXRuntime inference failed: bad allocation")
+
+    original_ocr = detector._ocr_engine
+    detector._ocr_engine = BrokenOcr()
+    try:
+        dummy = _load_viewport("no_giveaways_running.png")[:64, :64]
+        assert detector._run_ocr(dummy) == []
+        assert detector._ocr_engine is None  # Engine reset so next call rebuilds cleanly
+    finally:
+        detector._ocr_engine = original_ocr

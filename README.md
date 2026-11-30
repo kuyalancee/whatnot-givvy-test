@@ -39,4 +39,5 @@ can config params on config.yaml
 
 ### possible problems?
 - giveaway text in the stream itself messes up OCR?
-- tbd
+- fast "sudden death" wheels dont give OCR + delay enough time to enter the giveaway -> find a way to optimize (?)
+- more tbd

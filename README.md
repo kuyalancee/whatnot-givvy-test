@@ -4,10 +4,10 @@
 - stay mode - stay on one stream   
 - hop mode - hops after givvy pops  
 
-
+![pic](refs/readmepic.png)
 
 ### Bluestacks setup:
-1. open instance -> Settings (gear icon) -> Advanced
+1. open instance (900x1600) -> Settings (gear icon) -> Advanced
 2. Toggle **Android debug bridge (ADB)** -> ON and save
 3. verify in ps (optional):  
 ```powershell
@@ -35,4 +35,8 @@ python -m pip install -r requirements.txt
 - p: pause/resume
 - q: quit
 
-can config params on config.yaml# whatnot-givvy-test
+can config params on config.yaml
+
+### possible problems?
+- giveaway text in the stream itself messes up OCR?
+- tbd

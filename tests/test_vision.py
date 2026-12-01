@@ -50,6 +50,7 @@ def _load_viewport(filename: str):
         ("buyers_giveaway_whole_screen.png", PillState.NONE),
         ("region_restricted_giveaway.png", PillState.NONE),
         ("gift_card_region_restricted_giveaway.png", PillState.NONE),
+        ("FinishedStream_whole_screen.png", PillState.NONE),
         ("homepage.png", PillState.NONE),
     ],
 )
@@ -111,6 +112,9 @@ def test_banner_ocr_selecting_and_winner(detector: VisionDetector) -> None:
 
     none_b = detector.detect_banner_status(_load_viewport("no_giveaways_running.png"))
     assert none_b.status == BannerStatus.NONE, f"Got {none_b}"
+
+    ended_b = detector.detect_banner_status(_load_viewport("FinishedStream_whole_screen.png"))
+    assert ended_b.status == BannerStatus.STREAM_ENDED, f"Got {ended_b}"
 
 
 def test_buyers_giveaway_how_to_enter_detection(detector: VisionDetector) -> None:

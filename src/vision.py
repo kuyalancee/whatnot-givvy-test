@@ -465,7 +465,7 @@ class VisionDetector:
             status = BannerStatus.GIVEAWAY_WINNER
         elif "selecting winner" in combined or "drawing winner" in combined:
             status = BannerStatus.SELECTING_WINNER
-        elif any(k in combined for k in ("stream has ended", "live has ended", "broadcast ended", "show ended")):
+        elif self._is_ended_text(combined):
             status = BannerStatus.STREAM_ENDED
 
         return BannerDetection(status=status, ocr_texts=texts, roi_box=(x1, y1, x2, y2))
@@ -477,10 +477,7 @@ class VisionDetector:
         roi = frame[y1:y2, x1:x2]
         hits = self._run_ocr(preprocess_for_ocr(roi, scale=1.5))
         combined = " ".join(txt.lower() for _, txt, _ in hits)
-        return any(
-            k in combined
-            for k in ("stream has ended", "live has ended", "this live has ended", "broadcast has ended")
-        )
+        return self._is_ended_text(combined)
 
     def detect_homepage(self, frame: np.ndarray) -> Optional[Tuple[int, int]]:
         """Detect if Whatnot is on the Home feed and return the tap point for the first stream."""
@@ -601,4 +598,22 @@ class VisionDetector:
         return any(
             tok in compact
             for tok in ("onlygiveaway", "onlygivvy", "notavailableinyour", "regionrestricted")
+        )
+
+    @staticmethod
+    def _is_ended_text(norm: str) -> bool:
+        """Match ended-stream banner text regardless of RapidOCR spacing."""
+        compact = norm.lower().replace(" ", "")
+        return any(
+            tok in compact
+            for tok in (
+                "streamhasended",
+                "livehasended",
+                "thislivehasended",
+                "showhasended",
+                "thisshowhasended",
+                "broadcasthasended",
+                "broadcastended",
+                "showended",
+            )
         )

@@ -252,6 +252,7 @@ class GiveawayStateMachine:
                 self.stats.ended_streams_skipped += 1
                 self._pending_hop_dead = True
                 self._transition(BotState.HOPPING, "Stream ended banner detected")
+                self._handle_hopping(frame)
                 return True
             if self.mode == RunMode.HOP and banner.status in (
                 BannerStatus.GIVEAWAY_WINNER,

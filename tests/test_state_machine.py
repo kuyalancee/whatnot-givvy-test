@@ -344,6 +344,19 @@ def test_scanning_in_hop_mode_skips_just_announced_winner(config: dict) -> None:
     assert bot.state == BotState.SCANNING
 
 
+def test_scanning_hops_immediately_on_stream_ended_banner(config: dict) -> None:
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.STAY, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    vis.banner_status = BannerStatus.STREAM_ENDED
+    bot.step()
+    assert bot.stats.ended_streams_skipped == 1
+    assert len(ctrl.swipes) == 1
+    assert bot.state == BotState.SCANNING
+
+
 def test_random_up_down_after_2_hops_and_dead_up_recovery(config: dict, monkeypatch: pytest.MonkeyPatch) -> None:
     clock = FakeClock()
     ctrl = FakeController()

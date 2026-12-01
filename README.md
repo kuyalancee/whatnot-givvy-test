@@ -7,7 +7,7 @@
 ![pic](refs/readmepic.png)
 
 ### Bluestacks setup:
-1. open instance (MUST be Android 13 (Beta), 900x1600) -> Settings (gear icon) -> Advanced
+1. open instance (540x960) -> Settings (gear icon) -> Advanced
 2. Toggle **Android debug bridge (ADB)** -> ON and save
 3. verify in ps (optional):  
 ```powershell

@@ -43,14 +43,16 @@ vision:
   # Streamer header difference threshold to confirm a swipe moved to a new stream
   swipe_change_threshold: 4.5
 
+  # Multi-scale factors for fallback refs/ templates across 600dp (900x1600) and 360dp (540x960)
+  glyph_scales: [1.0, 1.65]
   # Normalized Android viewport ROIs: [x, y, width, height] in [0.0, 1.0]
   rois:
-    giveaway_pill: [0.72, 0.05, 0.27, 0.20]
-    enter_modal: [0.02, 0.06, 0.96, 0.40]
-    banner: [0.02, 0.04, 0.96, 0.20]
-    streamer_header: [0.08, 0.01, 0.58, 0.07]
-    video_center: [0.15, 0.30, 0.70, 0.40]
-    chat_input: [0.02, 0.78, 0.65, 0.10]
+    giveaway_pill: [0.66, 0.08, 0.33, 0.22]
+    enter_modal: [0.02, 0.08, 0.96, 0.57]
+    banner: [0.02, 0.06, 0.96, 0.22]
+    streamer_header: [0.08, 0.01, 0.58, 0.09]
+    video_center: [0.15, 0.28, 0.70, 0.34]
+    chat_input: [0.02, 0.55, 0.65, 0.33]
     homepage_top: [0.02, 0.03, 0.96, 0.16]
     homepage_bottom: [0.02, 0.88, 0.96, 0.12]
     homepage_first_card: [0.03, 0.15, 0.47, 0.42]

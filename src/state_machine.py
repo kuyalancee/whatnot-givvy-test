@@ -422,14 +422,20 @@ class GiveawayStateMachine:
 
     def _swipe_coords(self, width: int, height: int, direction: str) -> Tuple[int, int, int, int, int]:
         jitter = int(self.hum.get("swipe_jitter_px", 18))
-        sx = int(width * float(self.hum.get("swipe_start_x", 0.50))) + random.randint(-jitter, jitter)
-        ex = int(width * float(self.hum.get("swipe_end_x", 0.50))) + random.randint(-jitter, jitter)
         if direction == "up":
-            sy = int(height * float(self.hum.get("swipe_up_start_y", 0.26))) + random.randint(-jitter, jitter)
-            ey = int(height * float(self.hum.get("swipe_up_end_y", 0.76))) + random.randint(-jitter, jitter)
+            sx = int(width * float(self.hum.get("swipe_up_start_x", self.hum.get("swipe_start_x", 0.50))))
+            ex = int(width * float(self.hum.get("swipe_up_end_x", self.hum.get("swipe_end_x", 0.50))))
+            sy = int(height * float(self.hum.get("swipe_up_start_y", 0.26)))
+            ey = int(height * float(self.hum.get("swipe_up_end_y", 0.76)))
         else:
-            sy = int(height * float(self.hum.get("swipe_start_y", 0.72))) + random.randint(-jitter, jitter)
-            ey = int(height * float(self.hum.get("swipe_end_y", 0.24))) + random.randint(-jitter, jitter)
+            sx = int(width * float(self.hum.get("swipe_start_x", 0.50)))
+            ex = int(width * float(self.hum.get("swipe_end_x", 0.50)))
+            sy = int(height * float(self.hum.get("swipe_start_y", 0.72)))
+            ey = int(height * float(self.hum.get("swipe_end_y", 0.24)))
+        sx += random.randint(-jitter, jitter)
+        ex += random.randint(-jitter, jitter)
+        sy += random.randint(-jitter, jitter)
+        ey += random.randint(-jitter, jitter)
         dur = random.randint(
             int(self.hum.get("swipe_duration_min_ms", 280)),
             int(self.hum.get("swipe_duration_max_ms", 430)),

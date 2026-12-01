@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import logging
 import threading
 import time
@@ -116,16 +117,43 @@ def _poll_console_hotkey() -> Optional[str]:
     return None
 
 
+def apply_pie64_profile(config: dict) -> dict:
+    """Return a config copy tuned for BlueStacks Pie 64 touchscreen swipes (500,680 -> 580,220 @ ~600ms)."""
+    updated = copy.deepcopy(config)
+    hum = updated.setdefault("humanize", {})
+    hum["swipe_touchscreen"] = True
+    hum["swipe_start_x"] = 500.0 / 900.0
+    hum["swipe_start_y"] = 680.0 / 1600.0
+    hum["swipe_end_x"] = 580.0 / 900.0
+    hum["swipe_end_y"] = 220.0 / 1600.0
+    # Exact inverse for upward swipes
+    hum["swipe_up_start_x"] = 580.0 / 900.0
+    hum["swipe_up_start_y"] = 220.0 / 1600.0
+    hum["swipe_up_end_x"] = 500.0 / 900.0
+    hum["swipe_up_end_y"] = 680.0 / 1600.0
+    hum["swipe_jitter_px"] = 8
+    hum["swipe_duration_min_ms"] = 560
+    hum["swipe_duration_max_ms"] = 640
+    return updated
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Whatnot BlueStacks Giveaway Automation (ADB + OpenCV)")
     parser.add_argument("--config", default="config.yaml", help="Path to config.yaml")
     parser.add_argument("--mode", choices=["stay", "hop"], default=None, help="Initial mode (default from config.yaml)")
     parser.add_argument("--debug", action="store_true", help="Show live OpenCV debug overlay window")
     parser.add_argument("--dry-run", action="store_true", help="Detect and log without sending taps or swipes")
+    parser.add_argument(
+        "--pie64",
+        action="store_true",
+        help="Use Pie 64 touchscreen swipe preset (500,680 -> 580,220 @ ~600ms and inverse up)",
+    )
     args = parser.parse_args()
 
     cfg_path = Path(args.config)
     config = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    if args.pie64:
+        config = apply_pie64_profile(config)
 
     log_cfg = config.get("logging", {})
     logging.basicConfig(
@@ -152,7 +180,8 @@ def main() -> int:
     else:
         logger.warning("BlueStacks window not matched by title; continuing via ADB directly.")
 
-    adb = AdbClient(bs_cfg["adb_path"], bs_cfg["adb_serial"])
+    use_touchscreen = bool(config.get("humanize", {}).get("swipe_touchscreen", False))
+    adb = AdbClient(bs_cfg["adb_path"], bs_cfg["adb_serial"], swipe_touchscreen=use_touchscreen)
     try:
         adb.ensure_connected()
         adb.get_screen_size()
@@ -180,9 +209,10 @@ def main() -> int:
     last_seq = 0
     consecutive_adb_errors = 0
     logger.info(
-        "Started Whatnot Giveaway Bot | mode=%s | dry_run=%s | Hotkeys: [m]=toggle stay/hop, [p]=pause, [q]=quit",
+        "Started Whatnot Giveaway Bot | mode=%s | dry_run=%s | pie64=%s | Hotkeys: [m]=toggle stay/hop, [p]=pause, [q]=quit",
         bot.mode.value.upper(),
         args.dry_run,
+        args.pie64,
     )
 
     try:

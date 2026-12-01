@@ -54,3 +54,28 @@ def test_async_frame_grabber_paces_captures() -> None:
 
     # With 0.08s pacing over 0.22s, captures should be throttled (<= 5), not spinning unbounded
     assert 1 <= calls <= 5
+
+
+def test_adb_client_touchscreen_swipe_flag(monkeypatch) -> None:
+    recorded = []
+
+    def fake_run(self, *args, binary=False):
+        recorded.append(args)
+
+        class Res:
+            returncode = 0
+            stderr = ""
+
+        return Res()
+
+    monkeypatch.setattr(AdbClient, "_run", fake_run)
+
+    adb_default = AdbClient("dummy.exe", "127.0.0.1:5555")
+    adb_default._screen_size = type("Size", (), {"width": 900, "height": 1600})()
+    adb_default.swipe(450, 1150, 450, 380, 340)
+    assert recorded[-1][:3] == ("shell", "input", "swipe")
+
+    adb_pie64 = AdbClient("dummy.exe", "127.0.0.1:5555", swipe_touchscreen=True)
+    adb_pie64._screen_size = type("Size", (), {"width": 900, "height": 1600})()
+    adb_pie64.swipe(500, 680, 580, 220, 600)
+    assert recorded[-1] == ("shell", "input", "touchscreen", "swipe", "500", "680", "580", "220", "600")

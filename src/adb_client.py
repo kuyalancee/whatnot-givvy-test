@@ -33,10 +33,17 @@ class ScreenSize:
 class AdbClient:
     """Thin wrapper around BlueStacks HD-Adb.exe for screencap and touch injection."""
 
-    def __init__(self, adb_path: str, serial: str = "127.0.0.1:5555", timeout_sec: float = 10.0) -> None:
+    def __init__(
+        self,
+        adb_path: str,
+        serial: str = "127.0.0.1:5555",
+        timeout_sec: float = 10.0,
+        swipe_touchscreen: bool = False,
+    ) -> None:
         self.adb_path = adb_path
         self.serial = serial
         self.timeout_sec = timeout_sec
+        self.swipe_touchscreen = swipe_touchscreen
         self._screen_size: Optional[ScreenSize] = None
         self._raw_supported: Optional[bool] = None
         self._socket_ok: bool = True
@@ -223,7 +230,10 @@ class AdbClient:
         sy2 = max(1, min(size.height - 2, y2))
         dur = max(120, int(duration_ms))
 
-        res = self._run("shell", "input", "swipe", str(sx1), str(sy1), str(sx2), str(sy2), str(dur))
+        if self.swipe_touchscreen:
+            res = self._run("shell", "input", "touchscreen", "swipe", str(sx1), str(sy1), str(sx2), str(sy2), str(dur))
+        else:
+            res = self._run("shell", "input", "swipe", str(sx1), str(sy1), str(sx2), str(sy2), str(dur))
         if res.returncode != 0:
             raise AdbError(f"ADB swipe failed: {res.stderr.strip()}")
 

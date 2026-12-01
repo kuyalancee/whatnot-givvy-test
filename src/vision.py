@@ -101,8 +101,12 @@ def sobel_magnitude(bgr: np.ndarray) -> np.ndarray:
 
 
 def preprocess_for_ocr(bgr: np.ndarray, scale: float = 2.0) -> np.ndarray:
-    """Upscale and enhance local contrast (CLAHE) for OCR on translucent dark overlays."""
-    if scale != 1.0:
+    """Upscale small crops and enhance local contrast (CLAHE) for OCR on dark overlays."""
+    h, w = bgr.shape[:2]
+    max_dim = max(h, w)
+    if scale > 1.0 and max_dim * scale > 960.0:
+        scale = max(1.0, 960.0 / float(max(1, max_dim)))
+    if abs(scale - 1.0) > 0.05:
         bgr = cv2.resize(bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
     lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
     l_ch, a_ch, b_ch = cv2.split(lab)
@@ -328,19 +332,18 @@ class VisionDetector:
 
         all_texts: List[str] = []
         for bx, by, bw, bh in sorted(candidates, key=lambda b: b[1]):
+            # Trim blank white capsule margins horizontally (skip rounded corners) so Rec doesn't squish text
+            crop = roi[by : by + bh, bx : bx + bw]
+            margin_x = min(14, max(0, bw // 12))
+            if bw > margin_x * 2 + 16 and bh >= 8:
+                mid_band = cv2.cvtColor(crop[bh // 4 : (3 * bh) // 4, margin_x : bw - margin_x], cv2.COLOR_BGR2GRAY)
+                ink_cols = np.where(np.min(mid_band, axis=0) < 150)[0]
+                if len(ink_cols) > 0:
+                    tx1 = max(0, margin_x + int(ink_cols[0]) - 14)
+                    tx2 = min(bw, margin_x + int(ink_cols[-1]) + 15)
+                    crop = crop[:, tx1:tx2]
             pad = 4
-            cx1 = max(0, bx - pad)
-            cy1 = max(0, by - pad)
-            cx2 = min(roi_w, bx + bw + pad)
-            cy2 = min(roi_h, by + bh + pad)
-            crop = roi[cy1:cy2, cx1:cx2]
-            # Trim blank white capsule margins horizontally so text isn't squished by Rec
-            gray_cap = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-            ink_cols = np.where(np.min(gray_cap, axis=0) < 150)[0]
-            if len(ink_cols) > 0:
-                tx1 = max(0, int(ink_cols[0]) - 14)
-                tx2 = min(crop.shape[1], int(ink_cols[-1]) + 15)
-                crop = crop[:, tx1:tx2]
+            crop = cv2.copyMakeBorder(crop, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(255, 255, 255))
             upscaled = cv2.resize(crop, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
             ocr_hits = self._run_ocr(upscaled)
             joined = " ".join(txt for _, txt, _ in ocr_hits).strip()

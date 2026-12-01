@@ -28,6 +28,7 @@ python -m pip install -r requirements.txt
 3. terminal (hop default):
 ```powershell
    python main.py --debug
+   python main.py --debug --pie64   # for Pie 64-bit instances
 ```
 
 ### controls:

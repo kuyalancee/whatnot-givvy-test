@@ -391,3 +391,35 @@ def test_hopping_up_detects_top_of_feed_by_matching_streamer_handle(config: dict
     assert ctrl.swipes[1][1] > ctrl.swipes[1][3]  # corrective DOWN
     assert bot._hop_direction == "down"
     assert bot._hops_in_direction == 1
+
+
+def test_pie64_swipe_profile_down_and_inverse_up(config: dict) -> None:
+    from main import apply_pie64_profile
+
+    # Default config must remain unchanged for local Android 13 device
+    assert config["humanize"].get("swipe_touchscreen", False) is False
+    assert config["humanize"]["swipe_start_y"] == 0.72
+
+    pie_cfg = apply_pie64_profile(config)
+    assert pie_cfg["humanize"]["swipe_touchscreen"] is True
+
+    clock = FakeClock()
+    ctrl = FakeController(frame_shape=(1600, 900, 3))
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, pie_cfg, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    # Downward swipe centered near (500, 680) -> (580, 220), ~600ms
+    sx, sy, ex, ey, dur = bot._swipe_coords(900, 1600, "down")
+    assert abs(sx - 500) <= 12
+    assert abs(sy - 680) <= 12
+    assert abs(ex - 580) <= 12
+    assert abs(ey - 220) <= 12
+    assert 550 <= dur <= 650
+
+    # Upward swipe is the exact inverse: centered near (580, 220) -> (500, 680), ~600ms
+    ux, uy, uex, uey, udur = bot._swipe_coords(900, 1600, "up")
+    assert abs(ux - 580) <= 12
+    assert abs(uy - 220) <= 12
+    assert abs(uex - 500) <= 12
+    assert abs(uey - 680) <= 12
+    assert 550 <= udur <= 650

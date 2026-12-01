@@ -36,6 +36,8 @@ def _load_viewport(filename: str):
     [
         ("unentered_whole_screen.png", PillState.GIFT),
         ("gift_card_unentered_whole_screen.png", PillState.GIFT),
+        ("540x960_Whole_Screen.png", PillState.GIFT),
+        ("540x960_GiftCard_NotEntered.png", PillState.GIFT),
         ("entered_whole_screen.png", PillState.CHECKMARK),
         ("gift_card_entered_whole_screen.png", PillState.CHECKMARK),
         ("no_giveaways_running.png", PillState.NONE),
@@ -44,6 +46,7 @@ def _load_viewport(filename: str):
         ("enter_giveaway_whole_screen.png", PillState.NONE),
         ("unfollowed_host_unentered_giveaway.png", PillState.NONE),
         ("gift_card_enter_whole_screen.png", PillState.NONE),
+        ("540x960_GiftCard_Entering.png", PillState.NONE),
         ("buyers_giveaway_whole_screen.png", PillState.NONE),
         ("region_restricted_giveaway.png", PillState.NONE),
         ("gift_card_region_restricted_giveaway.png", PillState.NONE),
@@ -82,6 +85,7 @@ def test_debouncer_requires_confirm_frames(detector: VisionDetector) -> None:
         ("enter_giveaway_whole_screen.png", 0.10, 0.25),
         ("unfollowed_host_unentered_giveaway.png", 0.10, 0.25),
         ("gift_card_enter_whole_screen.png", 0.24, 0.42),
+        ("540x960_GiftCard_Entering.png", 0.42, 0.60),
     ],
 )
 def test_enter_modal_detection(
@@ -136,6 +140,28 @@ def test_homepage_detector_ignores_live_streams(detector: VisionDetector) -> Non
     assert detector.detect_homepage(_load_viewport("no_giveaways_running.png")) is None
 
 
+@pytest.mark.parametrize("filename", ["readmepic.png", "540x960_Whole_Screen.png"])
+def test_homepage_detector_exits_after_chat_ocr_when_spaces_dropped(
+    detector: VisionDetector, monkeypatch: pytest.MonkeyPatch, filename: str
+) -> None:
+    """RapidOCR often reads the chat bar as 'Saysomething.'; the live-stream guard must still
+    short-circuit after one OCR pass instead of running the slow nav + card passes."""
+    calls = []
+    original = detector._run_ocr
+
+    def counting_ocr(img):
+        hits = original(img)
+        calls.append([txt for _, txt, _ in hits])
+        return hits
+
+    monkeypatch.setattr(detector, "_run_ocr", counting_ocr)
+    assert detector.detect_homepage(_load_viewport(filename)) is None
+    assert any("saysomething" in t.lower().replace(" ", "") for t in calls[0]), (
+        f"precondition ({filename}): chat OCR was {calls[0]!r}"
+    )
+    assert len(calls) == 1, f"{filename}: expected 1 OCR pass, got {len(calls)}"
+
+
 def test_homepage_detector_finds_first_stream(detector: VisionDetector) -> None:
     frame = _load_viewport("homepage.png")
     pt = detector.detect_homepage(frame)
@@ -154,6 +180,8 @@ def test_homepage_detector_finds_first_stream(detector: VisionDetector) -> None:
         ("buyers_giveaway_whole_screen.png", "redlinepulls"),
         ("gift_card_enter_whole_screen.png", "sumosell"),
         ("selecting_winner.png", "fishbankstcg"),
+        ("540x960_Whole_Screen.png", "pahtec"),
+        ("540x960_GiftCard_NotEntered.png", "grabtronics"),
     ],
 )
 def test_detect_streamer_handle(detector: VisionDetector, filename: str, expected_handle: str) -> None:

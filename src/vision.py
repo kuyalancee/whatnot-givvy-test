@@ -148,29 +148,30 @@ class VisionDetector:
 
         self.gift_threshold = float(vision_cfg.get("gift_sobel_threshold", 0.68))
         self.check_threshold = float(vision_cfg.get("check_sobel_threshold", 0.70))
+        self.glyph_scales = [float(s) for s in vision_cfg.get("glyph_scales", [1.0, 1.65])]
         self.rois = vision_cfg["rois"]
 
         self.debouncer = FrameDebouncer(int(vision_cfg.get("confirm_frames", 2)))
         self._ocr_engine = None  # Lazy-loaded to keep non-OCR startup instant
 
-        self._gift_glyph, self._gift_base_w = self._load_glyph_template(
+        self._gift_glyph, self._gift_base_w, self._gift_is_native = self._load_glyph_template(
             native_name="gift_glyph.png",
             fallback_name="not_entered_gift_icon.png",
             fallback_crop=(22, 50, 4, 32),  # y1, y2, x1, x2 inside 81x54 pill
         )
-        self._check_glyph, self._check_base_w = self._load_glyph_template(
+        self._check_glyph, self._check_base_w, self._check_is_native = self._load_glyph_template(
             native_name="check_glyph.png",
             fallback_name="entered_checkmark.png",
             fallback_crop=(24, 54, 6, 34),  # y1, y2, x1, x2 inside 87x58 pill
         )
-        self._scaled_cache: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+        self._scaled_cache: Dict[int, List[Tuple[np.ndarray, np.ndarray]]] = {}
 
     def _load_glyph_template(
         self,
         native_name: str,
         fallback_name: str,
         fallback_crop: Tuple[int, int, int, int],
-    ) -> Tuple[np.ndarray, int]:
+    ) -> Tuple[np.ndarray, int, bool]:
         native_path = self.native_refs_dir / native_name
         if native_path.exists():
             img = cv2.imread(str(native_path))
@@ -184,7 +185,7 @@ class VisionDetector:
                 if m:
                     base_w = int(m.group(1))
             logger.info("Loaded native glyph template: %s (base_w=%d)", native_path, base_w)
-            return img, base_w
+            return img, base_w, True
 
         fallback_path = self.refs_dir / fallback_name
         img = cv2.imread(str(fallback_path))
@@ -195,14 +196,14 @@ class VisionDetector:
         y1, y2, x1, x2 = fallback_crop
         glyph = img[y1:y2, x1:x2]
         logger.info("Loaded cropped glyph from %s -> shape %s", fallback_path, glyph.shape)
-        return glyph, self.ref_viewport_width
+        return glyph, self.ref_viewport_width, False
 
-    def _get_sobel_glyphs(self, viewport_width: int) -> Tuple[np.ndarray, np.ndarray]:
+    def _get_sobel_glyphs(self, viewport_width: int) -> List[Tuple[np.ndarray, np.ndarray]]:
         if viewport_width in self._scaled_cache:
             return self._scaled_cache[viewport_width]
 
-        def _scale_feat(tmpl: np.ndarray, base_w: int) -> np.ndarray:
-            scale = viewport_width / float(base_w)
+        def _scale_feat(tmpl: np.ndarray, base_w: int, mult: float) -> np.ndarray:
+            scale = (viewport_width / float(base_w)) * mult
             if abs(scale - 1.0) > 0.02:
                 interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
                 resized = cv2.resize(
@@ -214,12 +215,16 @@ class VisionDetector:
                 resized = tmpl
             return sobel_magnitude(resized)
 
-        pair = (
-            _scale_feat(self._gift_glyph, self._gift_base_w),
-            _scale_feat(self._check_glyph, self._check_base_w),
-        )
-        self._scaled_cache[viewport_width] = pair
-        return pair
+        scales = [1.0] if (self._gift_is_native and self._check_is_native) else self.glyph_scales
+        pairs = [
+            (
+                _scale_feat(self._gift_glyph, self._gift_base_w, mult),
+                _scale_feat(self._check_glyph, self._check_base_w, mult),
+            )
+            for mult in scales
+        ]
+        self._scaled_cache[viewport_width] = pairs
+        return pairs
 
     @property
     def ocr(self):
@@ -261,32 +266,44 @@ class VisionDetector:
             return []
         return result
 
+    @staticmethod
+    def _match_best_glyph(
+        f_roi: np.ndarray,
+        templates: List[np.ndarray],
+        roi_x1: int,
+        roi_y1: int,
+    ) -> Tuple[float, Optional[Tuple[int, int]]]:
+        best_score = 0.0
+        best_center: Optional[Tuple[int, int]] = None
+        roi_h, roi_w = f_roi.shape[:2]
+        for tmpl in templates:
+            th, tw = tmpl.shape[:2]
+            if roi_h < th or roi_w < tw:
+                continue
+            res = cv2.matchTemplate(f_roi, tmpl, cv2.TM_CCOEFF_NORMED)
+            # Suppress uniform/flat patches where TM_CCOEFF_NORMED divides by near-zero variance (returns ~1.0)
+            local_mean = cv2.blur(f_roi, (tw, th))
+            valid = local_mean[th // 2 : th // 2 + res.shape[0], tw // 2 : tw // 2 + res.shape[1]] >= 35.0
+            if valid.shape == res.shape:
+                res = np.where(valid, res, 0.0)
+            _, score, _, loc = cv2.minMaxLoc(res)
+            if score > best_score:
+                best_score = float(score)
+                # Offset click slightly right/up toward pill center for safer tap target
+                best_center = (roi_x1 + loc[0] + int(tw * 0.9), roi_y1 + loc[1] + int(th * 0.4))
+        return best_score, best_center
+
     def detect_pill(self, frame: np.ndarray, use_debouncer: bool = True) -> PillDetection:
         """Detect unentered gift icon vs entered checkmark inside the top-right ROI."""
         h, w = frame.shape[:2]
         x1, y1, x2, y2 = roi_to_pixels(self.rois["giveaway_pill"], w, h)
         roi = frame[y1:y2, x1:x2]
 
-        f_gift, f_check = self._get_sobel_glyphs(w)
+        glyph_pairs = self._get_sobel_glyphs(w)
         f_roi = sobel_magnitude(roi)
 
-        gift_score = 0.0
-        check_score = 0.0
-        gift_center: Optional[Tuple[int, int]] = None
-        check_center: Optional[Tuple[int, int]] = None
-
-        if f_roi.shape[0] >= f_gift.shape[0] and f_roi.shape[1] >= f_gift.shape[1]:
-            _, gift_score, _, g_loc = cv2.minMaxLoc(cv2.matchTemplate(f_roi, f_gift, cv2.TM_CCOEFF_NORMED))
-            # Offset click slightly right/up toward pill center for safer tap target
-            gx = x1 + g_loc[0] + int(f_gift.shape[1] * 0.9)
-            gy = y1 + g_loc[1] + int(f_gift.shape[0] * 0.4)
-            gift_center = (gx, gy)
-
-        if f_roi.shape[0] >= f_check.shape[0] and f_roi.shape[1] >= f_check.shape[1]:
-            _, check_score, _, c_loc = cv2.minMaxLoc(cv2.matchTemplate(f_roi, f_check, cv2.TM_CCOEFF_NORMED))
-            cx = x1 + c_loc[0] + int(f_check.shape[1] * 0.9)
-            cy = y1 + c_loc[1] + int(f_check.shape[0] * 0.4)
-            check_center = (cx, cy)
+        gift_score, gift_center = self._match_best_glyph(f_roi, [g for g, _ in glyph_pairs], x1, y1)
+        check_score, check_center = self._match_best_glyph(f_roi, [c for _, c in glyph_pairs], x1, y1)
 
         raw_state = PillState.NONE
         if gift_score >= self.gift_threshold and gift_score > check_score:
@@ -469,12 +486,14 @@ class VisionDetector:
         """Detect if Whatnot is on the Home feed and return the tap point for the first stream."""
         h, w = frame.shape[:2]
 
-        # Safeguard: live streams show "Say something..." in the chat input bar
+        # Safeguard: live streams show "Say something..." in the chat input bar.
+        # Compare space-free: RapidOCR often merges it to "Saysomething.", and missing this
+        # early exit costs two extra full OCR passes (seconds) on every live-stream check.
         chat_roi_norm = self.rois.get("chat_input", [0.02, 0.78, 0.65, 0.10])
         cx1, cy1, cx2, cy2 = roi_to_pixels(chat_roi_norm, w, h)
         chat_hits = self._run_ocr(preprocess_for_ocr(frame[cy1:cy2, cx1:cx2], scale=1.5))
-        chat_txt = " ".join(t.lower() for _, t, _ in chat_hits)
-        if "say something" in chat_txt:
+        chat_txt = "".join(t.lower() for _, t, _ in chat_hits).replace(" ", "")
+        if "saysomething" in chat_txt:
             return None
 
         top_norm = self.rois.get("homepage_top", [0.02, 0.03, 0.96, 0.16])

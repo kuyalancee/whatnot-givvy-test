@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -71,6 +71,15 @@ class StubVision:
         self.streamer_handle = None
         self.video_diff = 10.0
         self.header_diff = 10.0
+        self.ocr_calls: List[str] = []
+        # Simulated OCR latency: OCR-backed detectors advance this clock when set
+        self.ocr_clock: Optional[FakeClock] = None
+        self.ocr_cost_sec = 0.0
+
+    def _ocr(self, name: str) -> None:
+        self.ocr_calls.append(name)
+        if self.ocr_clock is not None:
+            self.ocr_clock.advance(self.ocr_cost_sec)
 
     def detect_pill(self, frame: np.ndarray, use_debouncer: bool = True) -> PillDetection:
         conf = self.debouncer.update(self.raw_pill) if use_debouncer else self.raw_pill
@@ -85,6 +94,7 @@ class StubVision:
         )
 
     def detect_enter_modal(self, frame: np.ndarray, allow_full_roi_fallback: bool = True) -> ModalDetection:
+        self._ocr("modal")
         return ModalDetection(
             action=self.modal_action,
             button_center=(260, 200) if self.modal_action == ModalAction.ENTER_BUTTON else None,
@@ -93,6 +103,7 @@ class StubVision:
         )
 
     def detect_banner_status(self, frame: np.ndarray) -> BannerDetection:
+        self._ocr("banner")
         return BannerDetection(
             status=self.banner_status,
             ocr_texts=[],
@@ -100,12 +111,15 @@ class StubVision:
         )
 
     def detect_stream_ended_full(self, frame: np.ndarray) -> bool:
+        self._ocr("stream_ended")
         return self.ended_full
 
     def detect_homepage(self, frame: np.ndarray):
+        self._ocr("homepage")
         return self.homepage_point
 
     def detect_streamer_handle(self, frame: np.ndarray):
+        self._ocr("handle")
         return self.streamer_handle
 
     def roi_diff(self, frame_a: np.ndarray, frame_b: np.ndarray, roi_name: str) -> float:
@@ -423,3 +437,66 @@ def test_pie64_swipe_profile_down_and_inverse_up(config: dict) -> None:
     assert abs(uex - 500) <= 12
     assert abs(uey - 680) <= 12
     assert 550 <= udur <= 650
+
+
+def test_pending_pill_confirmation_skips_slow_ocr_checks(config: dict) -> None:
+    """A raw gift awaiting debounce confirmation must not wait behind banner/homepage OCR
+    (0.5-7s per call on live frames); the confirming frame should be processed right away."""
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    vis.raw_pill = PillState.GIFT
+    bot.step()  # Raw GIFT seen, not yet confirmed (first frame of a stream: all OCR checks are due)
+    assert bot.state == BotState.SCANNING
+    assert vis.ocr_calls == []
+
+    bot.step()  # Confirming frame -> tap immediately
+    assert bot.state == BotState.ENTERING
+    assert ctrl.taps == [(480, 140)]
+    assert vis.ocr_calls == []
+
+
+def test_pending_pill_still_respects_no_giveaway_timeout(config: dict) -> None:
+    """A flickering raw detection that never confirms must not pin the bot on a dead stream."""
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    timeout = float(config["behavior"]["no_giveaway_timeout_hop_sec"])
+    clock.advance(timeout + 0.5)
+    vis.raw_pill = PillState.GIFT
+    vis.debouncer.update(PillState.NONE)  # Previous frame was NONE, so this GIFT stays unconfirmed
+    bot.step()
+    assert bot.state == BotState.HOPPING
+
+
+@pytest.mark.parametrize("on_homepage", [False, True])
+def test_hop_marks_input_before_verification_ocr(config: dict, on_homepage: bool) -> None:
+    """Frames captured while the post-swipe handle/homepage OCR runs already show the new
+    stream; the frame gate (last_input_at) must not discard them."""
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    vis.ocr_clock = clock
+    vis.ocr_cost_sec = 1.0
+    vis.streamer_handle = None
+    vis.header_diff = 50.0  # Stream changed
+    vis.homepage_point = (140, 340) if on_homepage else None
+
+    settled_at: List[float] = []
+
+    def sleeper(sec: float) -> None:
+        clock.advance(sec)
+        settled_at.append(clock())
+
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=sleeper)  # type: ignore[arg-type]
+    bot._handle_hopping(ctrl.screencap())
+
+    assert bot.state == BotState.SCANNING
+    # Gate opens when the last input settles, not after the trailing verification OCR
+    assert bot.last_input_at == settled_at[-1]
+    if not on_homepage:
+        assert clock() - bot.last_input_at >= 2.0  # homepage + handle OCR ran after settling

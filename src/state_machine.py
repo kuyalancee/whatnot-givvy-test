@@ -219,61 +219,14 @@ class GiveawayStateMachine:
                 return
             self._enter_attempts_on_stream += 1
             tapped = self.controller.tap(tx, ty, jitter_px=int(self.hum.get("tap_jitter_px", 5)))
-            self.sleeper(float(self.beh.get("post_tap_pill_wait_sec", 0.85)))
-            self.last_input_at = self.clock()
+            self._settle_after_input(float(self.beh.get("post_tap_pill_wait_sec", 0.85)))
             self._transition(BotState.ENTERING, f"Tapped gift pill at {tapped}")
             return
 
-        # Periodic banner check during scanning (immediate on frame #1 of a stream)
-        banner_interval = 0.8 if self.mode == RunMode.HOP else 2.5
-        if now - self._last_banner_check_at >= banner_interval:
-            self._last_banner_check_at = now
-            banner = self.vision.detect_banner_status(frame)
-            self._last_banner_detect = banner
-            if banner.status == BannerStatus.STREAM_ENDED:
-                self.stats.ended_streams_skipped += 1
-                self._pending_hop_dead = True
-                self._transition(BotState.HOPPING, "Stream ended banner detected")
-                return
-            if self.mode == RunMode.HOP and banner.status in (
-                BannerStatus.GIVEAWAY_WINNER,
-                BannerStatus.SELECTING_WINNER,
-            ):
-                self._pending_hop_dead = False
-                self._transition(BotState.HOPPING, f"Giveaway ending ({banner.status.value}) -> hopping")
-                self._handle_hopping(frame)
-                return
-
-        # Decoupled homepage recovery check (every 3.0s to avoid extra OCR calls per frame)
-        if now - self._last_homepage_check_at >= 3.0:
-            self._last_homepage_check_at = now
-            first_stream = self.vision.detect_homepage(frame)
-            if first_stream is not None:
-                fx, fy = first_stream
-                if self.dry_run:
-                    self.last_action = f"[DRY-RUN] Homepage detected -> would tap first stream at ({fx}, {fy})"
-                    logger.info(self.last_action)
-                    return
-                tapped = self.controller.tap(fx, fy, jitter_px=int(self.hum.get("tap_jitter_px", 5)))
-                self.sleeper(float(self.beh.get("post_swipe_settle_sec", 0.9)))
-                self.last_input_at = self.clock()
-                self.stats.streams_visited += 1
-                self._last_frame = None
-                self._last_motion_at = self.clock()
-                self._transition(BotState.SCANNING, f"Homepage detected -> tapped first stream at {tapped}")
-                return
-
-        # Fast white-capsule-only check if pill isn't visible (~1ms when no modal is open)
-        if pill.raw_state == PillState.NONE and now - self._last_modal_check_at >= 1.5:
-            self._last_modal_check_at = now
-            modal = self.vision.detect_enter_modal(frame, allow_full_roi_fallback=False)
-            self._last_modal_detect = modal
-            if modal.action in (ModalAction.BUYER_ONLY, ModalAction.REGION_RESTRICTED):
-                self._skip_ineligible_stream(frame, modal.action)
-                return
-            if modal.action == ModalAction.ENTER_BUTTON:
-                self._transition(BotState.ENTERING, "Open Enter Giveaway modal detected")
-                return
+        # A raw gift/checkmark is awaiting debounce confirmation: skip the slow OCR checks
+        # (0.5-7s on live frames) so the confirming frame is processed without delay.
+        if pill.raw_state == PillState.NONE and self._run_scanning_ocr_checks(frame, now):
+            return
 
         if self.mode == RunMode.HOP:
             no_givvy_timeout = float(
@@ -286,6 +239,64 @@ class GiveawayStateMachine:
         if state_elapsed >= no_givvy_timeout:
             self._pending_hop_dead = True
             self._transition(BotState.HOPPING, f"No giveaway for {no_givvy_timeout:.0f}s")
+
+    def _run_scanning_ocr_checks(self, frame: np.ndarray, now: float) -> bool:
+        """Run periodic banner / homepage / modal checks. Returns True if it acted or transitioned."""
+        # Periodic banner check during scanning (immediate on frame #1 of a stream)
+        banner_interval = 0.8 if self.mode == RunMode.HOP else 2.5
+        if now - self._last_banner_check_at >= banner_interval:
+            self._last_banner_check_at = now
+            banner = self.vision.detect_banner_status(frame)
+            self._last_banner_detect = banner
+            if banner.status == BannerStatus.STREAM_ENDED:
+                self.stats.ended_streams_skipped += 1
+                self._pending_hop_dead = True
+                self._transition(BotState.HOPPING, "Stream ended banner detected")
+                return True
+            if self.mode == RunMode.HOP and banner.status in (
+                BannerStatus.GIVEAWAY_WINNER,
+                BannerStatus.SELECTING_WINNER,
+            ):
+                self._pending_hop_dead = False
+                self._transition(BotState.HOPPING, f"Giveaway ending ({banner.status.value}) -> hopping")
+                self._handle_hopping(frame)
+                return True
+
+        # Decoupled homepage recovery check (every 3.0s to avoid extra OCR calls per frame)
+        if now - self._last_homepage_check_at >= 3.0:
+            self._last_homepage_check_at = now
+            first_stream = self.vision.detect_homepage(frame)
+            if first_stream is not None:
+                fx, fy = first_stream
+                if self.dry_run:
+                    self.last_action = f"[DRY-RUN] Homepage detected -> would tap first stream at ({fx}, {fy})"
+                    logger.info(self.last_action)
+                    return True
+                tapped = self.controller.tap(fx, fy, jitter_px=int(self.hum.get("tap_jitter_px", 5)))
+                self._settle_after_input(float(self.beh.get("post_swipe_settle_sec", 0.9)))
+                self.stats.streams_visited += 1
+                self._last_frame = None
+                self._last_motion_at = self.clock()
+                self._transition(BotState.SCANNING, f"Homepage detected -> tapped first stream at {tapped}")
+                return True
+
+        # Fast white-capsule-only check if pill isn't visible (~1ms when no modal is open)
+        if now - self._last_modal_check_at >= 1.5:
+            self._last_modal_check_at = now
+            modal = self.vision.detect_enter_modal(frame, allow_full_roi_fallback=False)
+            self._last_modal_detect = modal
+            if modal.action in (ModalAction.BUYER_ONLY, ModalAction.REGION_RESTRICTED):
+                self._skip_ineligible_stream(frame, modal.action)
+                return True
+            if modal.action == ModalAction.ENTER_BUTTON:
+                self._transition(BotState.ENTERING, "Open Enter Giveaway modal detected")
+                return True
+        return False
+
+    def _settle_after_input(self, settle_sec: float) -> None:
+        """Wait for the UI to react to a tap/swipe, then gate out frames captured before now."""
+        self.sleeper(settle_sec)
+        self.last_input_at = self.clock()
 
     def _skip_ineligible_stream(self, frame: np.ndarray, action: ModalAction) -> None:
         """Record an ineligible giveaway and swipe directly to the next stream without KEYCODE_BACK."""
@@ -316,8 +327,7 @@ class GiveawayStateMachine:
                 logger.info(self.last_action)
                 return
             tapped = self.controller.tap(bx, by, jitter_px=int(self.hum.get("tap_jitter_px", 5)))
-            self.sleeper(float(self.beh.get("post_enter_wait_sec", 1.0)))
-            self.last_input_at = self.clock()
+            self._settle_after_input(float(self.beh.get("post_enter_wait_sec", 1.0)))
             self.stats.giveaways_entered += 1
             title_note = f" ({modal.title_guess})" if modal.title_guess else ""
             self._transition(BotState.ENTERED_WAITING, f"Entered giveaway{title_note} at {tapped}")
@@ -332,8 +342,7 @@ class GiveawayStateMachine:
             if not self.dry_run:
                 h, w = frame.shape[:2]
                 self.controller.tap(int(w * 0.50), int(h * 0.50), jitter_px=12)
-                self.sleeper(0.6)
-                self.last_input_at = self.clock()
+                self._settle_after_input(0.6)
             if self._enter_attempts_on_stream >= 2:
                 self._pending_hop_dead = True
                 self._transition(BotState.HOPPING, "Unknown/ineligible modal after retry -> hopping")
@@ -504,7 +513,9 @@ class GiveawayStateMachine:
             float(self.hum.get("hop_cooldown_min_sec", 0.2)),
             float(self.hum.get("hop_cooldown_max_sec", 0.6)),
         )
-        self.sleeper(settle + extra)
+        # Gate opens at settle time (not after the verification OCR below) so frames the grabber
+        # captures during that OCR already count toward the next SCANNING step.
+        self._settle_after_input(settle + extra)
 
         # Verify stream changed (handle equality first, pixel diff fallback) or recover homepage
         after_frame = self.controller.screencap()
@@ -512,7 +523,7 @@ class GiveawayStateMachine:
         if first_stream is not None:
             fx, fy = first_stream
             tapped = self.controller.tap(fx, fy, jitter_px=int(self.hum.get("tap_jitter_px", 5)))
-            self.sleeper(settle)
+            self._settle_after_input(settle)
             self.stats.streams_visited += 1
             self._advance_ping_pong(hit_top=True)
             self._last_frame = None
@@ -539,7 +550,7 @@ class GiveawayStateMachine:
                 hit_top = True
                 sx, sy, ex, ey, dur = self._swipe_coords(w, h, "down")
                 self.controller.swipe(sx, sy, ex, ey, duration_ms=dur)
-                self.sleeper(settle)
+                self._settle_after_input(settle)
             else:
                 logger.warning(
                     "Stream unchanged after DOWN swipe (handle=%s->%s, diff=%.2f); retrying swipe",
@@ -548,11 +559,10 @@ class GiveawayStateMachine:
                     header_diff,
                 )
                 self.controller.swipe(sx, sy, ex, max(20, ey - 40), duration_ms=dur + 60)
-                self.sleeper(settle)
+                self._settle_after_input(settle)
 
         self.stats.streams_visited += 1
         self._advance_ping_pong(hit_top=hit_top)
         self._last_frame = None
         self._last_motion_at = self.clock()
-        self.last_input_at = self._last_motion_at
         self._transition(BotState.SCANNING, f"Swiped {direction.upper()} to next stream")

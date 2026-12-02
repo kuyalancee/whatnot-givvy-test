@@ -52,6 +52,7 @@ class BotStats:
     giveaways_entered: int = 0
     buyer_giveaways_skipped: int = 0
     region_restricted_skipped: int = 0
+    blocked_hosts_skipped: int = 0
     stalls_recovered: int = 0
     ended_streams_skipped: int = 0
 
@@ -94,6 +95,11 @@ class GiveawayStateMachine:
         self.clock = clock
         self.sleeper = sleeper
 
+        raw_blocked = self.beh.get("blocked_hosts") or []
+        if isinstance(raw_blocked, str):
+            raw_blocked = [raw_blocked]
+        self.blocked_hosts: Tuple[str, ...] = tuple(str(h).strip() for h in raw_blocked if str(h).strip())
+
         self.state: BotState = BotState.SCANNING
         self.state_entered_at: float = self.clock()
         self.stats = BotStats()
@@ -105,6 +111,9 @@ class GiveawayStateMachine:
         self._last_homepage_check_at: float = 0.0
         self._last_modal_check_at: float = 0.0
         self._last_prompt_check_at: float = 0.0
+        self._last_handle_check_at: float = 0.0
+        self._known_stream_handle: Optional[str] = None
+        self._stream_handle_checked: bool = False
         self.last_input_at: float = 0.0
         self._stream_header_before_hop: Optional[np.ndarray] = None
         self._last_modal_detect: Optional[ModalDetection] = None
@@ -149,6 +158,8 @@ class GiveawayStateMachine:
             self._last_homepage_check_at = 0.0
             self._last_modal_check_at = 0.0
             self._last_prompt_check_at = 0.0
+            if prev_state == BotState.HOPPING:
+                self._reset_stream_handle_state()
         elif new_state == BotState.ENTERED_WAITING:
             self._last_prompt_check_at = 0.0
             if prev_state != BotState.ENTERED_WAITING:
@@ -219,6 +230,9 @@ class GiveawayStateMachine:
         state_elapsed: float,
         now: float,
     ) -> None:
+        if self._check_blocked_host(frame, now):
+            return
+
         if pill.confirmed_state == PillState.CHECKMARK:
             self._transition(BotState.ENTERED_WAITING, "Checkmark already active -> waiting")
             return
@@ -295,6 +309,7 @@ class GiveawayStateMachine:
                 self._last_frame = None
                 self._last_motion_at = self.clock()
                 self._transition(BotState.SCANNING, f"Homepage detected -> tapped first stream at {tapped}")
+                self._reset_stream_handle_state()
                 return True
 
         # Fast white-capsule-only check if pill isn't visible (~1ms when no modal is open)
@@ -308,6 +323,37 @@ class GiveawayStateMachine:
             if modal.action == ModalAction.ENTER_BUTTON:
                 self._transition(BotState.ENTERING, "Open Enter Giveaway modal detected")
                 return True
+        return False
+
+    def _reset_stream_handle_state(self, cached_handle: Optional[str] = None) -> None:
+        """Reset per-stream handle cache when entering a new stream."""
+        self._known_stream_handle = cached_handle
+        self._stream_handle_checked = False
+        self._last_handle_check_at = 0.0
+
+    def _check_blocked_host(self, frame: np.ndarray, now: float) -> bool:
+        """Immediately skip streams hosted by anyone in behavior.blocked_hosts."""
+        if not self.blocked_hosts or self._stream_handle_checked:
+            return False
+
+        if self._known_stream_handle is not None:
+            handle: Optional[str] = self._known_stream_handle
+            self._known_stream_handle = None
+            self._stream_handle_checked = True
+        else:
+            if now - self._last_handle_check_at < 3.0:
+                return False
+            self._last_handle_check_at = now
+            handle = self.vision.detect_streamer_handle(frame)
+            if handle is not None:
+                self._stream_handle_checked = True
+
+        if VisionDetector.is_host_blocked(handle, self.blocked_hosts):
+            self.stats.blocked_hosts_skipped += 1
+            self._pending_hop_dead = True
+            self._transition(BotState.HOPPING, f"Blocked host '@{handle}' skipped -> hopping")
+            self._handle_hopping(frame)
+            return True
         return False
 
     def _settle_after_input(self, settle_sec: float) -> None:
@@ -651,3 +697,4 @@ class GiveawayStateMachine:
         self._last_frame = None
         self._last_motion_at = self.clock()
         self._transition(BotState.SCANNING, f"Swiped {direction.upper()} to next stream")
+        self._reset_stream_handle_state(None if same_stream else after_handle)

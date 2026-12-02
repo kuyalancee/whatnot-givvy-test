@@ -609,3 +609,74 @@ def test_repeated_stuck_another_time_hops_instead_of_looping(config: dict) -> No
     assert len(ctrl.taps) == 3
     assert len(ctrl.swipes) == 1
     assert bot.state == BotState.SCANNING
+
+
+def test_blocked_host_skips_immediately_without_entering_giveaway(config: dict) -> None:
+    config["behavior"]["blocked_hosts"] = ["@Bad_Seller"]
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    # Initial stream handle -> before_handle inside hop -> after_handle on new stream
+    handles = iter(["bad_seller", "bad_seller", "other_seller"])
+    vis.detect_streamer_handle = lambda _f: (vis._ocr("handle") or next(handles))  # type: ignore[method-assign]
+    vis.raw_pill = PillState.GIFT
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    bot.step()
+    assert ctrl.taps == []
+    assert len(ctrl.swipes) == 1
+    assert bot.stats.blocked_hosts_skipped == 1
+    assert bot.state == BotState.SCANNING
+
+
+def test_hopping_into_blocked_host_uses_cached_handle_and_marks_dead_hop(
+    config: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config["behavior"]["blocked_hosts"] = ["bad_seller"]
+    monkeypatch.setattr("src.state_machine.random.random", lambda: 0.1)
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    # Simulate landing on bad_seller right after an UP hop
+    bot._hop_direction = "up"
+    bot._hops_in_direction = 3
+    # before_handle in _handle_hopping -> 'good_seller', after_handle -> 'bad_seller'
+    handles = iter(["good_seller", "bad_seller", "bad_seller", "third_seller"])
+    vis.ocr_calls.clear()
+
+    def next_handle(_frame):
+        vis._ocr("handle")
+        return next(handles)
+
+    vis.detect_streamer_handle = next_handle  # type: ignore[method-assign]
+    bot._handle_hopping(ctrl.screencap())
+    assert len(ctrl.swipes) == 1
+
+    # Next step in SCANNING sees cached 'bad_seller' without re-scanning handle first, skips & marks dead UP
+    ocr_before_step = len(vis.ocr_calls)
+    bot.step()
+    assert bot.stats.blocked_hosts_skipped == 1
+    assert len(ctrl.swipes) == 2
+    assert bot._consecutive_dead_up_hops == 1
+    # Only the handle reads inside the 2nd _handle_hopping happened (before + after), not an extra pre-check
+    assert vis.ocr_calls[ocr_before_step:].count("handle") == 2
+
+
+def test_non_blocked_host_only_checks_handle_once_per_stream(config: dict) -> None:
+    config["behavior"]["blocked_hosts"] = ["bad_seller"]
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    vis.streamer_handle = "good_seller"
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    clock.advance(0.3)
+    bot.step()
+
+    assert bot.state == BotState.ENTERING
+    assert len(ctrl.taps) == 1
+    assert vis.ocr_calls.count("handle") == 1

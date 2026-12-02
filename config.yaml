@@ -24,6 +24,8 @@ behavior:
   # In HOP mode, after at least N hops down, randomly choose UP vs DOWN on each hop
   min_down_hops_before_random: 2
   random_up_chance: 0.50
+  # Streamer handles to auto-skip immediately on sight (case-insensitive, e.g. ["some_host"])
+  blocked_hosts: []
   # Post-action settle delays (seconds)
   post_tap_pill_wait_sec: 0.85
   post_enter_wait_sec: 1.0

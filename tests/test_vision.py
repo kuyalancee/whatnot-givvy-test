@@ -233,6 +233,21 @@ def test_detect_streamer_handle(detector: VisionDetector, filename: str, expecte
     assert handle == expected_handle, f"{filename}: got {handle!r}"
 
 
+def test_is_host_blocked_handles_formatting_and_truncation(detector: VisionDetector) -> None:
+    assert VisionDetector.is_host_blocked("redlinepulls", ["@RedlinePulls"]) is True
+    assert VisionDetector.is_host_blocked("endlessonepiece", ["endless_one_piece"]) is True
+    assert VisionDetector.is_host_blocked("pokecards1", ["pokecards2"]) is False
+    assert VisionDetector.is_host_blocked(None, ["redlinepulls"]) is False
+    assert VisionDetector.is_host_blocked("redlinepulls", []) is False
+
+    # Real UI ellipsis truncation (e.g., 'akagami_no_ke...' on VerifiedBuyer screenshot)
+    trunc_handle = detector.detect_streamer_handle(_load_viewport("VerifiedBuyer_whole_screen.png"))
+    assert trunc_handle is not None
+    assert VisionDetector.is_host_blocked(trunc_handle, ["akagami_no_kendama"]) is True
+    assert VisionDetector.is_host_blocked(trunc_handle, ["akagami_no_ke..."]) is True
+    assert VisionDetector.is_host_blocked(trunc_handle, ["someone_else"]) is False
+
+
 def test_run_ocr_recovers_after_inference_error(detector: VisionDetector) -> None:
     class BrokenOcr:
         def __call__(self, _img):

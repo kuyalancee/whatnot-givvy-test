@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from enum import Enum
 from pathlib import Path
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Deque, Dict, Iterable, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -601,6 +601,34 @@ class VisionDetector:
         if handle_a == handle_b:
             return True
         return SequenceMatcher(None, handle_a, handle_b).ratio() >= 0.80
+
+    @staticmethod
+    def _parse_handle_stem(raw_handle: str) -> Tuple[str, bool]:
+        raw = str(raw_handle).strip().lower().lstrip("@")
+        truncated = raw.endswith("..")
+        stem_alnum = re.sub(r"[^a-z0-9]", "", raw.rstrip("."))
+        return stem_alnum, truncated
+
+    @staticmethod
+    def is_host_blocked(handle: Optional[str], blocked_hosts: Iterable[str]) -> bool:
+        """Return True if a detected streamer handle matches any configured blocked host."""
+        if not handle:
+            return False
+        stem_alnum, truncated = VisionDetector._parse_handle_stem(handle)
+        if len(stem_alnum) < 3:
+            return False
+
+        for entry in blocked_hosts:
+            b_alnum, b_truncated = VisionDetector._parse_handle_stem(entry)
+            if len(b_alnum) < 3:
+                continue
+            if stem_alnum == b_alnum:
+                return True
+            if truncated and len(stem_alnum) >= 5 and b_alnum.startswith(stem_alnum):
+                return True
+            if b_truncated and len(b_alnum) >= 5 and stem_alnum.startswith(b_alnum):
+                return True
+        return False
 
     def roi_diff(self, frame_a: np.ndarray, frame_b: np.ndarray, roi_name: str) -> float:
         """Mean absolute grayscale difference inside a named ROI."""

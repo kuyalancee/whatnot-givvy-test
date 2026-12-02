@@ -209,10 +209,11 @@ def main() -> int:
     last_seq = 0
     consecutive_adb_errors = 0
     logger.info(
-        "Started Whatnot Giveaway Bot | mode=%s | dry_run=%s | pie64=%s | Hotkeys: [m]=toggle stay/hop, [p]=pause, [q]=quit",
+        "Started Whatnot Giveaway Bot | mode=%s | dry_run=%s | pie64=%s | blocked_hosts=%d | Hotkeys: [m]=toggle stay/hop, [p]=pause, [q]=quit",
         bot.mode.value.upper(),
         args.dry_run,
         args.pie64,
+        len(bot.blocked_hosts),
     )
 
     try:
@@ -277,11 +278,12 @@ def main() -> int:
         if overlay is not None:
             overlay.close()
         logger.info(
-            "Session summary: streams=%d, entered=%d, buyer_skipped=%d, region_skipped=%d, ended_skipped=%d, stalls=%d",
+            "Session summary: streams=%d, entered=%d, buyer_skipped=%d, region_skipped=%d, blocked_skipped=%d, ended_skipped=%d, stalls=%d",
             bot.stats.streams_visited,
             bot.stats.giveaways_entered,
             bot.stats.buyer_giveaways_skipped,
             bot.stats.region_restricted_skipped,
+            bot.stats.blocked_hosts_skipped,
             bot.stats.ended_streams_skipped,
             bot.stats.stalls_recovered,
         )

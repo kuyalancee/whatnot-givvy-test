@@ -1,9 +1,6 @@
 # Personal notes / vault
 kb_vault/
 
-# Local user config (copy from config.yaml.example)
-config.yaml
-
 # Python caches & artifacts
 __pycache__/
 *.py[cod]

@@ -52,6 +52,7 @@ def _load_viewport(filename: str):
         ("gift_card_region_restricted_giveaway.png", PillState.NONE),
         ("FinishedStream_whole_screen.png", PillState.NONE),
         ("VerifiedBuyer_whole_screen.png", PillState.NONE),
+        ("poll_position_whole_screen.png", PillState.NONE),
         ("homepage.png", PillState.NONE),
     ],
 )
@@ -246,6 +247,25 @@ def test_is_host_blocked_handles_formatting_and_truncation(detector: VisionDetec
     assert VisionDetector.is_host_blocked(trunc_handle, ["akagami_no_kendama"]) is True
     assert VisionDetector.is_host_blocked(trunc_handle, ["akagami_no_ke..."]) is True
     assert VisionDetector.is_host_blocked(trunc_handle, ["someone_else"]) is False
+
+
+def test_poll_close_x_detection(detector: VisionDetector) -> None:
+    frame = _load_viewport("poll_position_whole_screen.png")
+    pt = detector.detect_poll_close(frame)
+    assert pt is not None
+    h, w = frame.shape[:2]
+    assert 0.84 <= pt[0] / float(w) <= 0.93
+    assert 0.14 <= pt[1] / float(h) <= 0.21
+
+    for clean_name in (
+        "unentered_whole_screen.png",
+        "gift_card_unentered_whole_screen.png",
+        "540x960_Whole_Screen.png",
+        "FinishedStream_whole_screen.png",
+        "VerifiedBuyer_whole_screen.png",
+        "homepage.png",
+    ):
+        assert detector.detect_poll_close(_load_viewport(clean_name)) is None, clean_name
 
 
 def test_run_ocr_recovers_after_inference_error(detector: VisionDetector) -> None:

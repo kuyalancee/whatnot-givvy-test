@@ -121,6 +121,7 @@ class GiveawayStateMachine:
         self._enter_attempts_on_stream: int = 0
         self._prompt_dismiss_attempts: int = 0
         self._last_prompt_dismiss_at: float = 0.0
+        self._last_poll_dismiss_at: float = 0.0
         self._hop_direction: str = "down"
         self._hops_in_direction: int = 0
         self._consecutive_dead_up_hops: int = 0
@@ -249,6 +250,10 @@ class GiveawayStateMachine:
             self._transition(BotState.ENTERING, f"Tapped gift pill at {tapped}")
             return
 
+        # Fast Sobel poll 'X' close check before slow OCR checks
+        if pill.raw_state == PillState.NONE and self._try_dismiss_poll(frame, now):
+            return
+
         # A raw gift/checkmark is awaiting debounce confirmation: skip the slow OCR checks
         # (0.5-7s on live frames) so the confirming frame is processed without delay.
         if pill.raw_state == PillState.NONE and self._run_scanning_ocr_checks(frame, now):
@@ -330,6 +335,32 @@ class GiveawayStateMachine:
         self._known_stream_handle = cached_handle
         self._stream_handle_checked = False
         self._last_handle_check_at = 0.0
+        self._last_poll_dismiss_at = 0.0
+
+    def _try_dismiss_poll(self, frame: np.ndarray, now: float) -> bool:
+        """Click a live poll's 'X' button once if visible so obscured pills become readable."""
+        if now - self._last_poll_dismiss_at < 4.0:
+            return False
+        pt = self.vision.detect_poll_close(frame)
+        if pt is None:
+            return False
+
+        self._last_poll_dismiss_at = now
+        px, py = pt
+        if self.dry_run:
+            self.last_action = f"[DRY-RUN] Would tap poll close 'X' at ({px}, {py})"
+            logger.info(self.last_action)
+            return True
+
+        jitter = min(3, int(self.hum.get("tap_jitter_px", 5)))
+        tapped = self.controller.tap(px, py, jitter_px=jitter)
+        self._settle_after_input(0.5)
+        self.vision.debouncer.reset()
+        self._last_frame = None
+        self._last_motion_at = self.clock()
+        self.last_action = f"Dismissed poll 'X' at {tapped}"
+        logger.info(self.last_action)
+        return True
 
     def _check_blocked_host(self, frame: np.ndarray, now: float) -> bool:
         """Immediately skip streams hosted by anyone in behavior.blocked_hosts."""
@@ -498,7 +529,9 @@ class GiveawayStateMachine:
                 self._transition(BotState.HOPPING, "Stream ended while waiting")
                 return
 
-        # If checkmark disappears (e.g. covered by Selecting Winner banner or cycle reset), verify outcome
+        # If checkmark disappears (e.g. covered by Selecting Winner banner, poll, or cycle reset), check overlays
+        if pill.raw_state == PillState.NONE and self._try_dismiss_poll(frame, now):
+            return
         if pill.raw_state == PillState.NONE and self._try_dismiss_another_time(
             frame, next_state=BotState.ENTERED_WAITING, now=now, keep_entered_at=True
         ):
@@ -539,6 +572,11 @@ class GiveawayStateMachine:
         # Only restore to waiting if no winner/selecting banner is present and 2 fresh checkmarks confirm it
         if banner.status == BannerStatus.NONE and pill.confirmed_state == PillState.CHECKMARK:
             self._transition(BotState.ENTERED_WAITING, "Checkmark restored -> continue waiting")
+            return
+
+        if banner.status == BannerStatus.NONE and pill.raw_state == PillState.NONE and self._try_dismiss_poll(
+            frame, self.clock()
+        ):
             return
 
         if banner.status == BannerStatus.NONE and self._try_dismiss_another_time(

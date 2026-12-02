@@ -42,6 +42,7 @@ vision:
   # Sobel gradient magnitude template matching thresholds
   gift_sobel_threshold: 0.63
   check_sobel_threshold: 0.70
+  poll_sobel_threshold: 0.65
   # Consecutive frames required to confirm gift or checkmark detection
   confirm_frames: 2
   # Frame difference threshold (mean abs diff 0-255) below which frame is considered frozen
@@ -54,6 +55,7 @@ vision:
   # Normalized Android viewport ROIs: [x, y, width, height] in [0.0, 1.0]
   rois:
     giveaway_pill: [0.66, 0.08, 0.33, 0.22]
+    poll_close: [0.80, 0.12, 0.16, 0.12]
     enter_modal: [0.02, 0.08, 0.96, 0.57]
     another_time_prompt: [0.03, 0.84, 0.45, 0.12]
     banner: [0.02, 0.06, 0.96, 0.22]

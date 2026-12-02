@@ -149,6 +149,7 @@ class VisionDetector:
 
         self.gift_threshold = float(vision_cfg.get("gift_sobel_threshold", 0.68))
         self.check_threshold = float(vision_cfg.get("check_sobel_threshold", 0.70))
+        self.poll_threshold = float(vision_cfg.get("poll_sobel_threshold", 0.65))
         self.glyph_scales = [float(s) for s in vision_cfg.get("glyph_scales", [1.0, 1.65])]
         self.rois = vision_cfg["rois"]
 
@@ -165,7 +166,15 @@ class VisionDetector:
             fallback_name="entered_checkmark.png",
             fallback_crop=(24, 54, 6, 34),  # y1, y2, x1, x2 inside 87x58 pill
         )
+        self._poll_glyph: Optional[np.ndarray] = None
+        self._poll_base_w: int = self.ref_viewport_width
+        poll_path = self.refs_dir / "poll_close_x.png"
+        if poll_path.exists():
+            poll_img = cv2.imread(str(poll_path))
+            if poll_img is not None:
+                self._poll_glyph = poll_img
         self._scaled_cache: Dict[int, List[Tuple[np.ndarray, np.ndarray]]] = {}
+        self._poll_scaled_cache: Dict[int, List[np.ndarray]] = {}
 
     def _load_glyph_template(
         self,
@@ -199,33 +208,46 @@ class VisionDetector:
         logger.info("Loaded cropped glyph from %s -> shape %s", fallback_path, glyph.shape)
         return glyph, self.ref_viewport_width, False
 
+    @staticmethod
+    def _scale_sobel_glyph(tmpl: np.ndarray, base_w: int, viewport_width: int, mult: float) -> np.ndarray:
+        scale = (viewport_width / float(base_w)) * mult
+        if abs(scale - 1.0) > 0.02:
+            interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+            resized = cv2.resize(
+                tmpl,
+                (max(8, int(round(tmpl.shape[1] * scale))), max(8, int(round(tmpl.shape[0] * scale)))),
+                interpolation=interp,
+            )
+        else:
+            resized = tmpl
+        return sobel_magnitude(resized)
+
     def _get_sobel_glyphs(self, viewport_width: int) -> List[Tuple[np.ndarray, np.ndarray]]:
         if viewport_width in self._scaled_cache:
             return self._scaled_cache[viewport_width]
 
-        def _scale_feat(tmpl: np.ndarray, base_w: int, mult: float) -> np.ndarray:
-            scale = (viewport_width / float(base_w)) * mult
-            if abs(scale - 1.0) > 0.02:
-                interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
-                resized = cv2.resize(
-                    tmpl,
-                    (max(8, int(round(tmpl.shape[1] * scale))), max(8, int(round(tmpl.shape[0] * scale)))),
-                    interpolation=interp,
-                )
-            else:
-                resized = tmpl
-            return sobel_magnitude(resized)
-
         scales = [1.0] if (self._gift_is_native and self._check_is_native) else self.glyph_scales
         pairs = [
             (
-                _scale_feat(self._gift_glyph, self._gift_base_w, mult),
-                _scale_feat(self._check_glyph, self._check_base_w, mult),
+                self._scale_sobel_glyph(self._gift_glyph, self._gift_base_w, viewport_width, mult),
+                self._scale_sobel_glyph(self._check_glyph, self._check_base_w, viewport_width, mult),
             )
             for mult in scales
         ]
         self._scaled_cache[viewport_width] = pairs
         return pairs
+
+    def _get_poll_sobel_glyphs(self, viewport_width: int) -> List[np.ndarray]:
+        if viewport_width in self._poll_scaled_cache:
+            return self._poll_scaled_cache[viewport_width]
+        if self._poll_glyph is None:
+            return []
+        templates = [
+            self._scale_sobel_glyph(self._poll_glyph, self._poll_base_w, viewport_width, mult)
+            for mult in (0.65, 0.85, 1.0)
+        ]
+        self._poll_scaled_cache[viewport_width] = templates
+        return templates
 
     @property
     def ocr(self):
@@ -273,10 +295,12 @@ class VisionDetector:
         templates: List[np.ndarray],
         roi_x1: int,
         roi_y1: int,
+        center_offset: Tuple[float, float] = (0.9, 0.4),
     ) -> Tuple[float, Optional[Tuple[int, int]]]:
         best_score = 0.0
         best_center: Optional[Tuple[int, int]] = None
         roi_h, roi_w = f_roi.shape[:2]
+        off_x, off_y = center_offset
         for tmpl in templates:
             th, tw = tmpl.shape[:2]
             if roi_h < th or roi_w < tw:
@@ -290,8 +314,7 @@ class VisionDetector:
             _, score, _, loc = cv2.minMaxLoc(res)
             if score > best_score:
                 best_score = float(score)
-                # Offset click slightly right/up toward pill center for safer tap target
-                best_center = (roi_x1 + loc[0] + int(tw * 0.9), roi_y1 + loc[1] + int(th * 0.4))
+                best_center = (roi_x1 + loc[0] + int(tw * off_x), roi_y1 + loc[1] + int(th * off_y))
         return best_score, best_center
 
     def detect_pill(self, frame: np.ndarray, use_debouncer: bool = True) -> PillDetection:
@@ -322,6 +345,26 @@ class VisionDetector:
             check_center=check_center,
             roi_box=(x1, y1, x2, y2),
         )
+
+    def detect_poll_close(self, frame: np.ndarray) -> Optional[Tuple[int, int]]:
+        """Detect the circular 'X' close button on an active live poll overlay."""
+        if self._poll_glyph is None:
+            return None
+        h, w = frame.shape[:2]
+        roi_norm = self.rois.get("poll_close", [0.80, 0.12, 0.16, 0.12])
+        x1, y1, x2, y2 = roi_to_pixels(roi_norm, w, h)
+        f_roi = sobel_magnitude(frame[y1:y2, x1:x2])
+        templates = self._get_poll_sobel_glyphs(w)
+        score, center = self._match_best_glyph(
+            f_roi,
+            templates,
+            x1,
+            y1,
+            center_offset=(0.5, 0.5),
+        )
+        if score >= self.poll_threshold and center is not None:
+            return center
+        return None
 
     def detect_enter_modal(
         self,

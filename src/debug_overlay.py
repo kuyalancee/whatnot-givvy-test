@@ -66,6 +66,10 @@ class DebugOverlay:
             ax1, ay1, ax2, ay2 = roi_to_pixels(rois["another_time_prompt"], w, h)
             cv2.rectangle(vis, (ax1, ay1), (ax2, ay2), (120, 220, 140), 1)
 
+        if "poll_close" in rois:
+            cx1, cy1, cx2, cy2 = roi_to_pixels(rois["poll_close"], w, h)
+            cv2.rectangle(vis, (cx1, cy1), (cx2, cy2), (0, 140, 255), 1)
+
         if snap.pill is not None:
             if snap.pill.gift_center is not None and snap.pill.raw_state == PillState.GIFT:
                 pt = (int(snap.pill.gift_center[0] * scale), int(snap.pill.gift_center[1] * scale))

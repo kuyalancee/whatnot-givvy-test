@@ -66,6 +66,7 @@ class StubVision:
         self.raw_pill = PillState.NONE
         self.modal_action = ModalAction.NONE
         self.another_time_center: Optional[Tuple[int, int]] = None
+        self.poll_close_center: Optional[Tuple[int, int]] = None
         self.banner_status = BannerStatus.NONE
         self.ended_full = False
         self.homepage_point = None
@@ -139,6 +140,9 @@ class StubVision:
     def detect_streamer_handle(self, frame: np.ndarray):
         self._ocr("handle")
         return self.streamer_handle
+
+    def detect_poll_close(self, frame: np.ndarray) -> Optional[Tuple[int, int]]:
+        return self.poll_close_center
 
     def roi_diff(self, frame_a: np.ndarray, frame_b: np.ndarray, roi_name: str) -> float:
         return self.header_diff if roi_name == "streamer_header" else self.video_diff
@@ -473,6 +477,7 @@ def test_pie64_swipe_profile_down_and_inverse_up(config: dict) -> None:
 def test_pending_pill_confirmation_skips_slow_ocr_checks(config: dict) -> None:
     """A raw gift awaiting debounce confirmation must not wait behind banner/homepage OCR
     (0.5-7s per call on live frames); the confirming frame should be processed right away."""
+    config["behavior"]["blocked_hosts"] = []
     clock = FakeClock()
     ctrl = FakeController()
     vis = StubVision()
@@ -680,3 +685,30 @@ def test_non_blocked_host_only_checks_handle_once_per_stream(config: dict) -> No
     assert bot.state == BotState.ENTERING
     assert len(ctrl.taps) == 1
     assert vis.ocr_calls.count("handle") == 1
+
+
+def test_poll_close_clicks_once_and_uncovers_giveaway(config: dict) -> None:
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    vis.raw_pill = PillState.NONE
+    vis.poll_close_center = (474, 157)
+    bot.step()
+    assert ctrl.taps == [(474, 157)]
+    assert ctrl.swipes == []
+    assert bot.state == BotState.SCANNING
+
+    # Cooldown prevents double-clicking if animation lags on the next tick
+    clock.advance(0.5)
+    bot.step()
+    assert ctrl.taps == [(474, 157)]
+
+    # Once poll disappears and gift pill is uncovered, normal entry proceeds
+    vis.poll_close_center = None
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERING
+    assert ctrl.taps == [(474, 157), (480, 140)]

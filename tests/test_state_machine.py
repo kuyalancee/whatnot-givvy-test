@@ -445,9 +445,10 @@ def test_hopping_up_detects_top_of_feed_by_matching_streamer_handle(config: dict
 def test_pie64_swipe_profile_down_and_inverse_up(config: dict) -> None:
     from main import apply_pie64_profile
 
-    # Default config must remain unchanged for local Android 13 device
+    # Default config uses the chat-free Android 13 swipe corridor
     assert config["humanize"].get("swipe_touchscreen", False) is False
-    assert config["humanize"]["swipe_start_y"] == 0.72
+    assert config["humanize"]["swipe_start_x"] == 0.78
+    assert config["humanize"]["swipe_start_y"] == 0.61
 
     pie_cfg = apply_pie64_profile(config)
     assert pie_cfg["humanize"]["swipe_touchscreen"] is True
@@ -712,3 +713,29 @@ def test_poll_close_clicks_once_and_uncovers_giveaway(config: dict) -> None:
     bot.step()
     assert bot.state == BotState.ENTERING
     assert ctrl.taps == [(474, 157), (480, 140)]
+
+
+def test_default_swipes_avoid_chat_and_retry_clears_overlay(config: dict) -> None:
+    clock = FakeClock()
+    ctrl = FakeController(frame_shape=(960, 540, 3))
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    # Both DOWN and UP swipe trajectories stay in the neutral chat-free right-center channel
+    for direction in ("down", "up"):
+        for _ in range(20):
+            sx, sy, ex, ey, dur = bot._swipe_coords(540, 960, direction)
+            assert int(540 * 0.74) <= sx <= int(540 * 0.82)
+            assert int(540 * 0.74) <= ex <= int(540 * 0.82)
+            assert int(960 * 0.28) <= sy <= int(960 * 0.65)
+            assert int(960 * 0.28) <= ey <= int(960 * 0.65)
+            assert 190 <= dur <= 250
+
+    # When a DOWN swipe lands on the same stream (e.g. chat focus intercepted swipe), retry taps neutral video first
+    vis.streamer_handle = "same_host"
+    bot._handle_hopping(ctrl.screencap())
+    assert len(ctrl.swipes) == 2
+    assert len(ctrl.taps) == 1
+    tx, ty = ctrl.taps[0]
+    assert int(540 * 0.72) <= tx <= int(540 * 0.84)
+    assert int(960 * 0.35) <= ty <= int(960 * 0.55)

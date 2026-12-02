@@ -722,11 +722,13 @@ class GiveawayStateMachine:
                 self._settle_after_input(settle)
             else:
                 logger.warning(
-                    "Stream unchanged after DOWN swipe (handle=%s->%s, diff=%.2f); retrying swipe",
+                    "Stream unchanged after DOWN swipe (handle=%s->%s, diff=%.2f); clearing overlay & retrying swipe",
                     before_handle,
                     after_handle,
                     header_diff,
                 )
+                self.controller.tap(int(w * 0.78), int(h * 0.45), jitter_px=5)
+                self._settle_after_input(0.3)
                 self.controller.swipe(sx, sy, ex, max(20, ey - 40), duration_ms=dur + 60)
                 self._settle_after_input(settle)
 

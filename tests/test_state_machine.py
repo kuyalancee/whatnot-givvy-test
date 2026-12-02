@@ -65,6 +65,7 @@ class StubVision:
         self.debouncer = FrameDebouncer(confirm_frames)
         self.raw_pill = PillState.NONE
         self.modal_action = ModalAction.NONE
+        self.another_time_center: Optional[Tuple[int, int]] = None
         self.banner_status = BannerStatus.NONE
         self.ended_full = False
         self.homepage_point = None
@@ -100,6 +101,23 @@ class StubVision:
             button_center=(260, 200) if self.modal_action == ModalAction.ENTER_BUTTON else None,
             button_box=(20, 180, 500, 220) if self.modal_action == ModalAction.ENTER_BUTTON else None,
             ocr_texts=["Enter Giveaway"] if self.modal_action == ModalAction.ENTER_BUTTON else [],
+        )
+
+    def detect_another_time_prompt(self, frame: np.ndarray) -> ModalDetection:
+        self._ocr("another_time")
+        if self.another_time_center is not None:
+            cx, cy = self.another_time_center
+            return ModalDetection(
+                action=ModalAction.ANOTHER_TIME,
+                button_center=(cx, cy),
+                button_box=(cx - 60, cy - 16, cx + 60, cy + 16),
+                ocr_texts=["Another time"],
+            )
+        return ModalDetection(
+            action=ModalAction.NONE,
+            button_center=None,
+            button_box=None,
+            ocr_texts=[],
         )
 
     def detect_banner_status(self, frame: np.ndarray) -> BannerDetection:
@@ -513,3 +531,81 @@ def test_hop_marks_input_before_verification_ocr(config: dict, on_homepage: bool
     assert bot.last_input_at == settled_at[-1]
     if not on_homepage:
         assert clock() - bot.last_input_at >= 2.0  # homepage + handle OCR ran after settling
+
+
+def test_scanning_clicks_another_time_immediately_to_continue(config: dict) -> None:
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    vis.raw_pill = PillState.NONE
+    vis.another_time_center = (140, 845)
+    bot.step()
+
+    assert ctrl.taps == [(140, 845)]
+    assert ctrl.swipes == []
+    assert ctrl.backs == 0
+    assert bot.state == BotState.SCANNING
+    # Prompt dismissal runs before homepage OCR (which would otherwise run extra passes because chat is covered)
+    assert "homepage" not in vis.ocr_calls
+
+    # Once dismissed, gift pill detection and entry continue normally
+    vis.another_time_center = None
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERING
+    assert ctrl.taps == [(140, 845), (480, 140)]
+
+
+def test_entering_and_waiting_dismiss_another_time_prompt(config: dict) -> None:
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    # Trigger popup while in ENTERING before modal timeout elapses
+    bot._transition(BotState.ENTERING, "Tapped pill")
+    vis.another_time_center = (140, 845)
+    clock.advance(0.5)
+    bot.step()
+
+    assert ctrl.taps == [(140, 845)]
+    assert bot.state == BotState.SCANNING
+    assert ctrl.swipes == []
+
+    # Trigger popup after already entered (ENTERED_WAITING -> checkmark hidden by scrim)
+    vis.another_time_center = None
+    bot._transition(BotState.ENTERED_WAITING, "Entered giveaway")
+    clock.advance(2.5)
+    vis.raw_pill = PillState.NONE
+    vis.another_time_center = (140, 845)
+    bot.step()
+
+    assert ctrl.taps == [(140, 845), (140, 845)]
+    assert bot.state == BotState.ENTERED_WAITING
+    assert ctrl.swipes == []
+
+
+def test_repeated_stuck_another_time_hops_instead_of_looping(config: dict) -> None:
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    vis.raw_pill = PillState.NONE
+    vis.another_time_center = (140, 845)
+
+    for _ in range(3):
+        clock.advance(1.6)
+        bot.step()
+    assert len(ctrl.taps) == 3
+    assert len(ctrl.swipes) == 0
+
+    # 4th consecutive stuck prompt on the same stream gives up and hops
+    clock.advance(1.6)
+    bot.step()
+    assert len(ctrl.taps) == 3
+    assert len(ctrl.swipes) == 1
+    assert bot.state == BotState.SCANNING

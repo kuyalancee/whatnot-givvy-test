@@ -49,6 +49,7 @@ vision:
   rois:
     giveaway_pill: [0.66, 0.08, 0.33, 0.22]
     enter_modal: [0.02, 0.08, 0.96, 0.57]
+    another_time_prompt: [0.03, 0.84, 0.45, 0.12]
     banner: [0.02, 0.06, 0.96, 0.22]
     streamer_header: [0.08, 0.01, 0.58, 0.09]
     video_center: [0.15, 0.28, 0.70, 0.34]

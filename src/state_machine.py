@@ -104,11 +104,14 @@ class GiveawayStateMachine:
         self._last_banner_check_at: float = 0.0
         self._last_homepage_check_at: float = 0.0
         self._last_modal_check_at: float = 0.0
+        self._last_prompt_check_at: float = 0.0
         self.last_input_at: float = 0.0
         self._stream_header_before_hop: Optional[np.ndarray] = None
         self._last_modal_detect: Optional[ModalDetection] = None
         self._last_banner_detect: Optional[BannerDetection] = None
         self._enter_attempts_on_stream: int = 0
+        self._prompt_dismiss_attempts: int = 0
+        self._last_prompt_dismiss_at: float = 0.0
         self._hop_direction: str = "down"
         self._hops_in_direction: int = 0
         self._consecutive_dead_up_hops: int = 0
@@ -127,7 +130,8 @@ class GiveawayStateMachine:
 
     def _transition(self, new_state: BotState, reason: str) -> None:
         now = self.clock()
-        logger.info("State %s -> %s (%s)", self.state.value, new_state.value, reason)
+        prev_state = self.state
+        logger.info("State %s -> %s (%s)", prev_state.value, new_state.value, reason)
         self.state = new_state
         self.state_entered_at = now
         self.last_action = reason
@@ -144,8 +148,16 @@ class GiveawayStateMachine:
             self._last_banner_check_at = 0.0
             self._last_homepage_check_at = 0.0
             self._last_modal_check_at = 0.0
+            self._last_prompt_check_at = 0.0
+        elif new_state == BotState.ENTERED_WAITING:
+            self._last_prompt_check_at = 0.0
+            if prev_state != BotState.ENTERED_WAITING:
+                self._prompt_dismiss_attempts = 0
+        elif new_state == BotState.VERIFYING_OUTCOME:
+            self._last_prompt_check_at = 0.0
         elif new_state == BotState.HOPPING:
             self._enter_attempts_on_stream = 0
+            self._prompt_dismiss_attempts = 0
 
     def _update_motion(self, frame: np.ndarray, now: float) -> float:
         if self._last_frame is not None:
@@ -263,6 +275,10 @@ class GiveawayStateMachine:
                 self._handle_hopping(frame)
                 return True
 
+        # Dismiss blocking 'Another time' prompts (e.g., Verified Buyer to bid) before homepage OCR
+        if self._try_dismiss_another_time(frame, next_state=BotState.SCANNING, now=now):
+            return True
+
         # Decoupled homepage recovery check (every 3.0s to avoid extra OCR calls per frame)
         if now - self._last_homepage_check_at >= 3.0:
             self._last_homepage_check_at = now
@@ -298,6 +314,62 @@ class GiveawayStateMachine:
         """Wait for the UI to react to a tap/swipe, then gate out frames captured before now."""
         self.sleeper(settle_sec)
         self.last_input_at = self.clock()
+
+    def _try_dismiss_another_time(
+        self,
+        frame: np.ndarray,
+        next_state: BotState,
+        *,
+        now: Optional[float] = None,
+        interval_sec: Optional[float] = 1.5,
+        keep_entered_at: bool = False,
+    ) -> bool:
+        """Click 'Another time' if visible so stream overlays/pills become readable again."""
+        ts = self.clock() if now is None else now
+        if interval_sec is not None:
+            if ts - self._last_prompt_check_at < interval_sec:
+                return False
+            self._last_prompt_check_at = ts
+
+        prompt = self.vision.detect_another_time_prompt(frame)
+        self._last_modal_detect = prompt
+        if prompt.action != ModalAction.ANOTHER_TIME or prompt.button_center is None:
+            return False
+
+        if ts - self._last_prompt_dismiss_at > 15.0:
+            self._prompt_dismiss_attempts = 0
+        self._last_prompt_dismiss_at = ts
+
+        ax, ay = prompt.button_center
+        if self.dry_run:
+            self.last_action = f"[DRY-RUN] Would tap 'Another time' at ({ax}, {ay})"
+            logger.info(self.last_action)
+            return True
+
+        if self._prompt_dismiss_attempts >= 3:
+            logger.warning(
+                "'Another time' prompt persisted after %d taps -> hopping",
+                self._prompt_dismiss_attempts,
+            )
+            self._pending_hop_dead = True
+            self._transition(BotState.HOPPING, "Repeated 'Another time' prompt stuck -> hopping")
+            self._handle_hopping(frame)
+            return True
+
+        self._prompt_dismiss_attempts += 1
+        tapped = self.controller.tap(ax, ay, jitter_px=int(self.hum.get("tap_jitter_px", 5)))
+        self._settle_after_input(float(self.beh.get("post_dismiss_prompt_wait_sec", 0.6)))
+        self._last_frame = None
+        self._last_motion_at = self.clock()
+
+        reason = f"Dismissed 'Another time' prompt at {tapped}"
+        prev_entered_at = self.state_entered_at
+        self._transition(next_state, reason)
+        if keep_entered_at:
+            self.state_entered_at = prev_entered_at
+        self._last_modal_detect = prompt
+        self._last_prompt_check_at = self.clock()
+        return True
 
     def _skip_ineligible_stream(self, frame: np.ndarray, action: ModalAction) -> None:
         """Record an ineligible giveaway and swipe directly to the next stream without KEYCODE_BACK."""
@@ -336,6 +408,9 @@ class GiveawayStateMachine:
 
         if modal.action in (ModalAction.BUYER_ONLY, ModalAction.REGION_RESTRICTED):
             self._skip_ineligible_stream(frame, modal.action)
+            return
+
+        if self._try_dismiss_another_time(frame, next_state=BotState.SCANNING, interval_sec=None):
             return
 
         # Modal timeout (~4.5s) -> tap neutral center video to collapse overlay without leaving stream
@@ -378,6 +453,10 @@ class GiveawayStateMachine:
                 return
 
         # If checkmark disappears (e.g. covered by Selecting Winner banner or cycle reset), verify outcome
+        if pill.raw_state == PillState.NONE and self._try_dismiss_another_time(
+            frame, next_state=BotState.ENTERED_WAITING, now=now, keep_entered_at=True
+        ):
+            return
         if pill.raw_state == PillState.NONE and pill.confirmed_state == PillState.NONE and state_elapsed >= 2.0:
             self._transition(BotState.VERIFYING_OUTCOME, "Checkmark vanished -> verifying outcome")
         elif pill.confirmed_state == PillState.GIFT and state_elapsed >= 3.0:
@@ -414,6 +493,11 @@ class GiveawayStateMachine:
         # Only restore to waiting if no winner/selecting banner is present and 2 fresh checkmarks confirm it
         if banner.status == BannerStatus.NONE and pill.confirmed_state == PillState.CHECKMARK:
             self._transition(BotState.ENTERED_WAITING, "Checkmark restored -> continue waiting")
+            return
+
+        if banner.status == BannerStatus.NONE and self._try_dismiss_another_time(
+            frame, next_state=BotState.VERIFYING_OUTCOME, keep_entered_at=True
+        ):
             return
 
         verify_window = float(self.beh.get("outcome_verify_sec", 14.0))

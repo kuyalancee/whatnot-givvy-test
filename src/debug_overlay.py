@@ -62,6 +62,10 @@ class DebugOverlay:
         hx1, hy1, hx2, hy2 = roi_to_pixels(rois["streamer_header"], w, h)
         cv2.rectangle(vis, (hx1, hy1), (hx2, hy2), (200, 160, 255), 1)
 
+        if "another_time_prompt" in rois:
+            ax1, ay1, ax2, ay2 = roi_to_pixels(rois["another_time_prompt"], w, h)
+            cv2.rectangle(vis, (ax1, ay1), (ax2, ay2), (120, 220, 140), 1)
+
         if snap.pill is not None:
             if snap.pill.gift_center is not None and snap.pill.raw_state == PillState.GIFT:
                 pt = (int(snap.pill.gift_center[0] * scale), int(snap.pill.gift_center[1] * scale))

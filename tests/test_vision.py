@@ -51,6 +51,7 @@ def _load_viewport(filename: str):
         ("region_restricted_giveaway.png", PillState.NONE),
         ("gift_card_region_restricted_giveaway.png", PillState.NONE),
         ("FinishedStream_whole_screen.png", PillState.NONE),
+        ("VerifiedBuyer_whole_screen.png", PillState.NONE),
         ("homepage.png", PillState.NONE),
     ],
 )
@@ -137,6 +138,44 @@ def test_region_restricted_giveaway_detection(detector: VisionDetector, filename
     frame = _load_viewport(filename)
     modal = detector.detect_enter_modal(frame)
     assert modal.action == ModalAction.REGION_RESTRICTED, f"{filename}: got {modal}"
+
+
+def test_verified_buyer_another_time_detection(detector: VisionDetector) -> None:
+    frame = _load_viewport("VerifiedBuyer_whole_screen.png")
+    det = detector.detect_another_time_prompt(frame)
+    assert det.action == ModalAction.ANOTHER_TIME, f"Got {det}"
+    assert det.button_center is not None
+    assert det.button_box is not None
+    h, w = frame.shape[:2]
+    x_ratio = det.button_center[0] / float(w)
+    y_ratio = det.button_center[1] / float(h)
+    assert 0.04 <= x_ratio <= 0.45, f"x_ratio={x_ratio:.3f}"
+    assert 0.84 <= y_ratio <= 0.93, f"y_ratio={y_ratio:.3f}"
+
+    for clean_name in (
+        "no_giveaways_running.png",
+        "unentered_whole_screen.png",
+        "540x960_Whole_Screen.png",
+        "FinishedStream_whole_screen.png",
+        "homepage.png",
+    ):
+        other = detector.detect_another_time_prompt(_load_viewport(clean_name))
+        assert other.action == ModalAction.NONE, f"{clean_name}: got {other}"
+
+
+def test_another_time_detection_handles_split_ocr_tokens(
+    detector: VisionDetector, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    frame = _load_viewport("VerifiedBuyer_whole_screen.png")
+    split_hits = [
+        ([[60.0, 50.0], [135.0, 50.0], [135.0, 74.0], [60.0, 74.0]], "Another", 0.98),
+        ([[140.0, 50.0], [198.0, 50.0], [198.0, 74.0], [140.0, 74.0]], "time", 0.97),
+    ]
+    monkeypatch.setattr(detector, "_run_ocr", lambda _img: split_hits)
+    det = detector.detect_another_time_prompt(frame)
+    assert det.action == ModalAction.ANOTHER_TIME
+    assert det.button_center is not None
+    assert det.button_box is not None
 
 
 def test_homepage_detector_ignores_live_streams(detector: VisionDetector) -> None:

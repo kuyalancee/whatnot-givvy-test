@@ -29,6 +29,7 @@ class ModalAction(str, Enum):
     ENTER_BUTTON = "enter_button"
     BUYER_ONLY = "buyer_only"
     REGION_RESTRICTED = "region_restricted"
+    ANOTHER_TIME = "another_time"
 
 
 class BannerStatus(str, Enum):
@@ -414,14 +415,11 @@ class VisionDetector:
 
             norm = clean.lower()
             if self._is_enter_text(norm):
-                xs = [p[0] / 2.0 for p in box]
-                ys = [p[1] / 2.0 for p in box]
-                bx1, bx2 = int(x1 + min(xs)), int(x1 + max(xs))
-                by1, by2 = int(y1 + min(ys)), int(y1 + max(ys))
+                full_box, center = self._ocr_boxes_bounds([box], x1, y1, scale=2.0)
                 return ModalDetection(
                     action=ModalAction.ENTER_BUTTON,
-                    button_center=((bx1 + bx2) // 2, (by1 + by2) // 2),
-                    button_box=(bx1, by1, bx2, by2),
+                    button_center=center,
+                    button_box=full_box,
                     ocr_texts=all_texts,
                     title_guess=title_guess,
                 )
@@ -448,6 +446,45 @@ class VisionDetector:
             button_box=None,
             ocr_texts=all_texts,
             title_guess=title_guess,
+        )
+
+    def detect_another_time_prompt(self, frame: np.ndarray) -> ModalDetection:
+        """Detect the 'Another time' button on 'Become a Verified Buyer' modals."""
+        h, w = frame.shape[:2]
+        roi_norm = self.rois.get("another_time_prompt", [0.03, 0.84, 0.45, 0.12])
+        x1, y1, x2, y2 = roi_to_pixels(roi_norm, w, h)
+        ocr_scale = 1.0
+        hits = self._run_ocr(preprocess_for_ocr(frame[y1:y2, x1:x2], scale=ocr_scale))
+        clean_hits = [(box, txt.strip()) for box, txt, _score in hits if txt.strip()]
+        texts = [clean for _, clean in clean_hits]
+
+        for box, clean in clean_hits:
+            if self._is_another_time_text(clean):
+                full_box, center = self._ocr_boxes_bounds([box], x1, y1, scale=ocr_scale)
+                return ModalDetection(
+                    action=ModalAction.ANOTHER_TIME,
+                    button_center=center,
+                    button_box=full_box,
+                    ocr_texts=texts,
+                )
+
+        for idx in range(len(clean_hits) - 1):
+            box_a, txt_a = clean_hits[idx]
+            box_b, txt_b = clean_hits[idx + 1]
+            if self._is_another_time_text(f"{txt_a} {txt_b}"):
+                full_box, center = self._ocr_boxes_bounds([box_a, box_b], x1, y1, scale=ocr_scale)
+                return ModalDetection(
+                    action=ModalAction.ANOTHER_TIME,
+                    button_center=center,
+                    button_box=full_box,
+                    ocr_texts=texts,
+                )
+
+        return ModalDetection(
+            action=ModalAction.NONE,
+            button_center=None,
+            button_box=None,
+            ocr_texts=texts,
         )
 
     def detect_banner_status(self, frame: np.ndarray) -> BannerDetection:
@@ -617,3 +654,23 @@ class VisionDetector:
                 "showended",
             )
         )
+
+    @staticmethod
+    def _is_another_time_text(norm: str) -> bool:
+        """Match 'Another time' button text regardless of RapidOCR spacing."""
+        compact = re.sub(r"[^a-z]", "", norm.lower())
+        return "anothertime" in compact
+
+    @staticmethod
+    def _ocr_boxes_bounds(
+        boxes: List,
+        origin_x: int,
+        origin_y: int,
+        scale: float,
+    ) -> Tuple[Tuple[int, int, int, int], Tuple[int, int]]:
+        """Convert one or more OCR polygon boxes to (bounding_box, center) in frame pixels."""
+        xs = [p[0] / scale for box in boxes for p in box]
+        ys = [p[1] / scale for box in boxes for p in box]
+        bx1, bx2 = int(origin_x + min(xs)), int(origin_x + max(xs))
+        by1, by2 = int(origin_y + min(ys)), int(origin_y + max(ys))
+        return (bx1, by1, bx2, by2), ((bx1 + bx2) // 2, (by1 + by2) // 2)

@@ -1,4 +1,5 @@
 # Whatnot Giveaway Automation Configuration
+# Copy this file to config.yaml and customize locally (config.yaml is gitignored).
 
 bluestacks:
   window_title: "WHATNOT GIVVY FARM"
@@ -12,7 +13,7 @@ behavior:
   default_mode: "hop"
   # Seconds to search a stream with no active giveaway before swiping (mode-specific)
   no_giveaway_timeout_hop_sec: 15.0
-  no_giveaway_timeout_stay_sec: 30.0
+  no_giveaway_timeout_stay_sec: 15.0
   # Seconds to wait after entering a giveaway before assuming the stream stalled and hopping
   entered_max_wait_sec: 330.0
   # Grace window when checkmark disappears (e.g., masked by "Selecting Winner" banner)
@@ -25,11 +26,7 @@ behavior:
   min_down_hops_before_random: 2
   random_up_chance: 0.50
   # Streamer handles to auto-skip immediately on sight (case-insensitive, e.g. ["some_host"])
-  blocked_hosts: 
-    - "ghostpackstcg277"
-    - "strawhatbreaks"
-    - "mattyjames"
-    - "hudson_hobby"
+  blocked_hosts: []
   # Post-action settle delays (seconds)
   post_tap_pill_wait_sec: 0.85
   post_enter_wait_sec: 1.0

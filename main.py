@@ -151,6 +151,9 @@ def main() -> int:
     args = parser.parse_args()
 
     cfg_path = Path(args.config)
+    if not cfg_path.exists():
+        print(f"Config file not found: {cfg_path}. Copy config.yaml.example to config.yaml first.")
+        return 1
     config = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     if args.pie64:
         config = apply_pie64_profile(config)

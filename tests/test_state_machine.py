@@ -150,7 +150,7 @@ class StubVision:
 
 @pytest.fixture
 def config() -> dict:
-    return yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+    return yaml.safe_load((ROOT / "config.yaml.example").read_text(encoding="utf-8"))
 
 
 def test_no_giveaway_mode_timeouts(config: dict) -> None:

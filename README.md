@@ -24,8 +24,9 @@ python -m pip install -r requirements.txt
 
 ### launch:
 1. clone and cd to dir
-2. have instance open and be in stream
-3. terminal (hop default):
+2. copy `config.yaml.example` to `config.yaml` and customize (e.g., `blocked_hosts`, timeouts)
+3. have instance open and be in stream
+4. terminal (hop default):
 ```powershell
    python main.py --debug
    python main.py --debug --pie64   # for Pie 64-bit instances

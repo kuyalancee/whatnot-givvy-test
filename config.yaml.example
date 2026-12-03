@@ -67,14 +67,14 @@ humanize:
   # Gaussian tap jitter radius in pixels
   tap_jitter_px: 5
   # Swipe coordinates in neutral right-center video corridor (avoids live chat & right icons)
-  swipe_start_x: 0.78
+  swipe_start_x: 0.80
   swipe_start_y: 0.61
-  swipe_end_x: 0.78
-  swipe_end_y: 0.29
+  swipe_end_x: 0.80
+  swipe_end_y: 0.31
   # Reverse swipe coordinates (top-to-bottom swipe to go back up to previous streams)
-  swipe_up_start_y: 0.30
-  swipe_up_end_y: 0.62
-  swipe_jitter_px: 8
+  swipe_up_start_y: 0.31
+  swipe_up_end_y: 0.61
+  swipe_jitter_px: 5
   swipe_duration_min_ms: 190
   swipe_duration_max_ms: 250
   # Random extra delay between hops (seconds)

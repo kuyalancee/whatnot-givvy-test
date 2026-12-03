@@ -392,6 +392,12 @@ class GiveawayStateMachine:
         self.sleeper(settle_sec)
         self.last_input_at = self.clock()
 
+    def _tap_neutral(self, frame: np.ndarray, settle_sec: float = 0.3) -> None:
+        """Tap chat-free right-center video space to dismiss overlays without hitting chat rows or icons."""
+        h, w = frame.shape[:2]
+        self.controller.tap(int(w * 0.80), int(h * 0.43), jitter_px=5)
+        self._settle_after_input(settle_sec)
+
     def _try_dismiss_another_time(
         self,
         frame: np.ndarray,
@@ -490,12 +496,10 @@ class GiveawayStateMachine:
         if self._try_dismiss_another_time(frame, next_state=BotState.SCANNING, interval_sec=None):
             return
 
-        # Modal timeout (~4.5s) -> tap neutral center video to collapse overlay without leaving stream
+        # Modal timeout (~4.5s) -> tap neutral right-center video to collapse overlay without hitting chat
         if (self.clock() - self.state_entered_at) >= 4.5:
             if not self.dry_run:
-                h, w = frame.shape[:2]
-                self.controller.tap(int(w * 0.50), int(h * 0.50), jitter_px=12)
-                self._settle_after_input(0.6)
+                self._tap_neutral(frame, settle_sec=0.6)
             if self._enter_attempts_on_stream >= 2:
                 self._pending_hop_dead = True
                 self._transition(BotState.HOPPING, "Unknown/ineligible modal after retry -> hopping")
@@ -727,8 +731,7 @@ class GiveawayStateMachine:
                     after_handle,
                     header_diff,
                 )
-                self.controller.tap(int(w * 0.78), int(h * 0.45), jitter_px=5)
-                self._settle_after_input(0.3)
+                self._tap_neutral(frame, settle_sec=0.3)
                 self.controller.swipe(sx, sy, ex, max(20, ey - 40), duration_ms=dur + 60)
                 self._settle_after_input(settle)
 

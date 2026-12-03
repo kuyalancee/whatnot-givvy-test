@@ -447,7 +447,7 @@ def test_pie64_swipe_profile_down_and_inverse_up(config: dict) -> None:
 
     # Default config uses the chat-free Android 13 swipe corridor
     assert config["humanize"].get("swipe_touchscreen", False) is False
-    assert config["humanize"]["swipe_start_x"] == 0.78
+    assert config["humanize"]["swipe_start_x"] == 0.80
     assert config["humanize"]["swipe_start_y"] == 0.61
 
     pie_cfg = apply_pie64_profile(config)
@@ -725,10 +725,10 @@ def test_default_swipes_avoid_chat_and_retry_clears_overlay(config: dict) -> Non
     for direction in ("down", "up"):
         for _ in range(20):
             sx, sy, ex, ey, dur = bot._swipe_coords(540, 960, direction)
-            assert int(540 * 0.74) <= sx <= int(540 * 0.82)
-            assert int(540 * 0.74) <= ex <= int(540 * 0.82)
-            assert int(960 * 0.28) <= sy <= int(960 * 0.65)
-            assert int(960 * 0.28) <= ey <= int(960 * 0.65)
+            assert int(540 * 0.77) <= sx <= int(540 * 0.83)
+            assert int(540 * 0.77) <= ex <= int(540 * 0.83)
+            assert int(960 * 0.30) <= sy <= int(960 * 0.62)
+            assert int(960 * 0.30) <= ey <= int(960 * 0.62)
             assert 190 <= dur <= 250
 
     # When a DOWN swipe lands on the same stream (e.g. chat focus intercepted swipe), retry taps neutral video first
@@ -737,5 +737,23 @@ def test_default_swipes_avoid_chat_and_retry_clears_overlay(config: dict) -> Non
     assert len(ctrl.swipes) == 2
     assert len(ctrl.taps) == 1
     tx, ty = ctrl.taps[0]
-    assert int(540 * 0.72) <= tx <= int(540 * 0.84)
-    assert int(960 * 0.35) <= ty <= int(960 * 0.55)
+    assert int(540 * 0.76) <= tx <= int(540 * 0.84)
+    assert int(960 * 0.38) <= ty <= int(960 * 0.50)
+
+
+def test_entering_timeout_tap_avoids_chat_zone(config: dict) -> None:
+    clock = FakeClock()
+    ctrl = FakeController(frame_shape=(960, 540, 3))
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    bot._transition(BotState.ENTERING, "Tapped pill")
+    clock.advance(4.6)
+    bot.step()
+
+    assert bot.state == BotState.SCANNING
+    assert len(ctrl.taps) == 1
+    tx, ty = ctrl.taps[0]
+    # Must tap right-side neutral clear space, NOT center (0.50, 0.50) chat rows
+    assert int(540 * 0.76) <= tx <= int(540 * 0.84)
+    assert int(960 * 0.38) <= ty <= int(960 * 0.50)

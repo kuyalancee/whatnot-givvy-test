@@ -395,7 +395,7 @@ class GiveawayStateMachine:
     def _tap_neutral(self, frame: np.ndarray, settle_sec: float = 0.3) -> None:
         """Tap chat-free right-center video space to dismiss overlays without hitting chat rows or icons."""
         h, w = frame.shape[:2]
-        self.controller.tap(int(w * 0.80), int(h * 0.43), jitter_px=5)
+        self.controller.tap(int(w * 0.815), int(h * 0.43), jitter_px=4)
         self._settle_after_input(settle_sec)
 
     def _try_dismiss_another_time(
@@ -603,24 +603,24 @@ class GiveawayStateMachine:
                 self._transition(BotState.SCANNING, "Outcome verified -> staying to scan")
 
     def _swipe_coords(self, width: int, height: int, direction: str) -> Tuple[int, int, int, int, int]:
-        jitter = int(self.hum.get("swipe_jitter_px", 18))
+        jitter = int(self.hum.get("swipe_jitter_px", 4))
         if direction == "up":
-            sx = int(width * float(self.hum.get("swipe_up_start_x", self.hum.get("swipe_start_x", 0.50))))
-            ex = int(width * float(self.hum.get("swipe_up_end_x", self.hum.get("swipe_end_x", 0.50))))
-            sy = int(height * float(self.hum.get("swipe_up_start_y", 0.26)))
-            ey = int(height * float(self.hum.get("swipe_up_end_y", 0.76)))
+            sx = int(width * float(self.hum.get("swipe_up_start_x", self.hum.get("swipe_start_x", 0.815))))
+            ex = int(width * float(self.hum.get("swipe_up_end_x", self.hum.get("swipe_end_x", 0.815))))
+            sy = int(height * float(self.hum.get("swipe_up_start_y", 0.29)))
+            ey = int(height * float(self.hum.get("swipe_up_end_y", 0.64)))
         else:
-            sx = int(width * float(self.hum.get("swipe_start_x", 0.50)))
-            ex = int(width * float(self.hum.get("swipe_end_x", 0.50)))
-            sy = int(height * float(self.hum.get("swipe_start_y", 0.72)))
-            ey = int(height * float(self.hum.get("swipe_end_y", 0.24)))
+            sx = int(width * float(self.hum.get("swipe_start_x", 0.815)))
+            ex = int(width * float(self.hum.get("swipe_end_x", 0.815)))
+            sy = int(height * float(self.hum.get("swipe_start_y", 0.64)))
+            ey = int(height * float(self.hum.get("swipe_end_y", 0.29)))
         sx += random.randint(-jitter, jitter)
         ex += random.randint(-jitter, jitter)
         sy += random.randint(-jitter, jitter)
         ey += random.randint(-jitter, jitter)
         dur = random.randint(
-            int(self.hum.get("swipe_duration_min_ms", 280)),
-            int(self.hum.get("swipe_duration_max_ms", 430)),
+            int(self.hum.get("swipe_duration_min_ms", 135)),
+            int(self.hum.get("swipe_duration_max_ms", 175)),
         )
         return sx, sy, ex, ey, dur
 
@@ -732,7 +732,9 @@ class GiveawayStateMachine:
                     header_diff,
                 )
                 self._tap_neutral(frame, settle_sec=0.3)
-                self.controller.swipe(sx, sy, ex, max(20, ey - 40), duration_ms=dur + 60)
+                retry_ey = max(int(h * 0.285), ey - 10)
+                retry_dur = max(115, dur - 20)
+                self.controller.swipe(sx, sy, ex, retry_ey, duration_ms=retry_dur)
                 self._settle_after_input(settle)
 
         self.stats.streams_visited += 1

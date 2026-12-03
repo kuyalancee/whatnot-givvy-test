@@ -447,8 +447,8 @@ def test_pie64_swipe_profile_down_and_inverse_up(config: dict) -> None:
 
     # Default config uses the chat-free Android 13 swipe corridor
     assert config["humanize"].get("swipe_touchscreen", False) is False
-    assert config["humanize"]["swipe_start_x"] == 0.80
-    assert config["humanize"]["swipe_start_y"] == 0.61
+    assert config["humanize"]["swipe_start_x"] == 0.815
+    assert config["humanize"]["swipe_start_y"] == 0.64
 
     pie_cfg = apply_pie64_profile(config)
     assert pie_cfg["humanize"]["swipe_touchscreen"] is True
@@ -721,24 +721,29 @@ def test_default_swipes_avoid_chat_and_retry_clears_overlay(config: dict) -> Non
     vis = StubVision()
     bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
 
-    # Both DOWN and UP swipe trajectories stay in the neutral chat-free right-center channel
+    # Both DOWN and UP swipe trajectories stay in the verified clear channel between chat/heart (<=421) and toolbar (>=455),
+    # and between the $10 gift-card pill (<=271) and bid widget (>=635) at 540x960.
     for direction in ("down", "up"):
         for _ in range(20):
             sx, sy, ex, ey, dur = bot._swipe_coords(540, 960, direction)
-            assert int(540 * 0.77) <= sx <= int(540 * 0.83)
-            assert int(540 * 0.77) <= ex <= int(540 * 0.83)
-            assert int(960 * 0.30) <= sy <= int(960 * 0.62)
-            assert int(960 * 0.30) <= ey <= int(960 * 0.62)
-            assert 190 <= dur <= 250
+            assert int(540 * 0.79) <= sx <= int(540 * 0.84)
+            assert int(540 * 0.79) <= ex <= int(540 * 0.84)
+            assert int(960 * 0.285) <= sy <= int(960 * 0.645)
+            assert int(960 * 0.285) <= ey <= int(960 * 0.645)
+            assert 135 <= dur <= 175
 
-    # When a DOWN swipe lands on the same stream (e.g. chat focus intercepted swipe), retry taps neutral video first
+    # When a DOWN swipe lands on the same stream, retry taps neutral video first and swipes crisp without entering pill zone
     vis.streamer_handle = "same_host"
     bot._handle_hopping(ctrl.screencap())
     assert len(ctrl.swipes) == 2
     assert len(ctrl.taps) == 1
     tx, ty = ctrl.taps[0]
-    assert int(540 * 0.76) <= tx <= int(540 * 0.84)
+    assert int(540 * 0.79) <= tx <= int(540 * 0.84)
     assert int(960 * 0.38) <= ty <= int(960 * 0.50)
+    first_dur = ctrl.swipes[0][4]
+    _rsx, _rsy, _rex, rey, retry_dur = ctrl.swipes[1]
+    assert rey >= int(960 * 0.28)
+    assert 115 <= retry_dur <= first_dur
 
 
 def test_entering_timeout_tap_avoids_chat_zone(config: dict) -> None:
@@ -754,6 +759,6 @@ def test_entering_timeout_tap_avoids_chat_zone(config: dict) -> None:
     assert bot.state == BotState.SCANNING
     assert len(ctrl.taps) == 1
     tx, ty = ctrl.taps[0]
-    # Must tap right-side neutral clear space, NOT center (0.50, 0.50) chat rows
-    assert int(540 * 0.76) <= tx <= int(540 * 0.84)
+    # Must tap right-side neutral clear space, NOT center (0.50, 0.50) chat rows or heart (<=421)
+    assert int(540 * 0.79) <= tx <= int(540 * 0.84)
     assert int(960 * 0.38) <= ty <= int(960 * 0.50)

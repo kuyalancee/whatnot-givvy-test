@@ -457,7 +457,7 @@ class VisionDetector:
                 title_guess = clean
 
             norm = clean.lower()
-            if self._is_enter_text(norm):
+            if self._is_fallback_enter_cta(clean):
                 full_box, center = self._ocr_boxes_bounds([box], x1, y1, scale=2.0)
                 return ModalDetection(
                     action=ModalAction.ENTER_BUTTON,
@@ -691,6 +691,19 @@ class VisionDetector:
                 and not VisionDetector._is_region_restricted_text(norm)
             )
         return False
+
+    @staticmethod
+    def _is_fallback_enter_cta(text: str) -> bool:
+        """Reject conversational chat lines mentioning 'enter giveaway' when no white modal capsule exists."""
+        clean = text.strip()
+        if not clean or len(clean) > 34 or any(ch in clean for ch in ("@", "?", "!")):
+            return False
+        norm = clean.lower()
+        if not VisionDetector._is_enter_text(norm):
+            return False
+        if re.search(r"\b(cant|can't|wont|won't|did|how|why|anyone|someone|please|plz|help|you|u|i)\b", norm):
+            return False
+        return True
 
     @staticmethod
     def _is_buyer_text(norm: str) -> bool:

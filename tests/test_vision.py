@@ -281,3 +281,26 @@ def test_run_ocr_recovers_after_inference_error(detector: VisionDetector) -> Non
         assert detector._ocr_engine is None  # Engine reset so next call rebuilds cleanly
     finally:
         detector._ocr_engine = original_ocr
+
+
+def test_enter_modal_fallback_ignores_chat_chatter(
+    detector: VisionDetector, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When no white modal capsule is open, chat messages mentioning 'enter giveaway' must not be tapped."""
+    frame = _load_viewport("no_giveaways_running.png")
+    chat_hits = [
+        ([[40.0, 120.0], [320.0, 120.0], [320.0, 150.0], [40.0, 150.0]], "@bob can u enter giveaway", 0.96),
+        ([[40.0, 170.0], [340.0, 170.0], [340.0, 200.0], [40.0, 200.0]], "did anyone enter givvy?", 0.95),
+        ([[40.0, 220.0], [300.0, 220.0], [300.0, 250.0], [40.0, 250.0]], "cant enter the giveaway", 0.95),
+    ]
+    monkeypatch.setattr(detector, "_run_ocr", lambda _img: chat_hits)
+    modal = detector.detect_enter_modal(frame, allow_full_roi_fallback=True)
+    assert modal.action == ModalAction.NONE
+
+    cta_hits = [
+        ([[140.0, 320.0], [380.0, 320.0], [380.0, 360.0], [140.0, 360.0]], "Enter Giveaway", 0.99),
+    ]
+    monkeypatch.setattr(detector, "_run_ocr", lambda _img: cta_hits)
+    clean_modal = detector.detect_enter_modal(frame, allow_full_roi_fallback=True)
+    assert clean_modal.action == ModalAction.ENTER_BUTTON
+    assert clean_modal.button_center is not None

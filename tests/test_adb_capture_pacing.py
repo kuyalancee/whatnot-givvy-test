@@ -6,9 +6,11 @@ import threading
 import time
 
 import numpy as np
+import pytest
 
-from main import AsyncFrameGrabber
+from main import AsyncFrameGrabber, capture_interval_for, is_out_of_memory
 from src.adb_client import AdbClient
+from src.state_machine import BotState
 
 
 def test_adb_client_screencap_is_serialized(monkeypatch) -> None:
@@ -38,22 +40,121 @@ def test_adb_client_screencap_is_serialized(monkeypatch) -> None:
     assert max_active == 1
 
 
+class CountingAdb:
+    """Fake ADB client recording capture start/end times."""
+
+    def __init__(self, capture_sec: float = 0.0) -> None:
+        self.capture_sec = capture_sec
+        self.spans: list[tuple[float, float]] = []
+
+    def screencap(self) -> np.ndarray:
+        start = time.monotonic()
+        if self.capture_sec:
+            time.sleep(self.capture_sec)
+        self.spans.append((start, time.monotonic()))
+        return np.zeros((16, 16, 3), dtype=np.uint8)
+
+
+def _consume(grabber: AsyncFrameGrabber, duration_sec: float) -> int:
+    seq, consumed = 0, 0
+    end = time.monotonic() + duration_sec
+    while time.monotonic() < end:
+        _, seq = grabber.get_frame(last_seq=seq, min_started_at=0.0)
+        consumed += 1
+    return consumed
+
+
 def test_async_frame_grabber_paces_captures() -> None:
-    calls = 0
-
-    class CountingAdb:
-        def screencap(self) -> np.ndarray:
-            nonlocal calls
-            calls += 1
-            return np.zeros((16, 16, 3), dtype=np.uint8)
-
-    grabber = AsyncFrameGrabber(adb_client=CountingAdb(), min_interval_sec=0.08)  # type: ignore[arg-type]
+    adb = CountingAdb()
+    grabber = AsyncFrameGrabber(adb_client=adb, min_interval_sec=0.08)  # type: ignore[arg-type]
     grabber.start()
-    time.sleep(0.22)
+    _consume(grabber, 0.22)
     grabber.stop()
 
     # With 0.08s pacing over 0.22s, captures should be throttled (<= 5), not spinning unbounded
-    assert 1 <= calls <= 5
+    assert 1 <= len(adb.spans) <= 5
+
+
+def test_async_frame_grabber_captures_only_on_demand() -> None:
+    """Every screencap leaks ~2 MB inside BlueStacks HD-Player, so frames nobody consumes
+    (e.g. while the main loop is busy with OCR) must never be captured."""
+    adb = CountingAdb()
+    grabber = AsyncFrameGrabber(adb_client=adb, min_interval_sec=0.0)  # type: ignore[arg-type]
+    grabber.start()
+    time.sleep(0.2)  # Consumer busy: nothing requested
+    assert len(adb.spans) == 0
+
+    seq = 0
+    for _ in range(3):
+        _, seq = grabber.get_frame(last_seq=seq, min_started_at=0.0)
+        time.sleep(0.05)  # Simulated processing; no captures should pile up meanwhile
+    grabber.stop()
+    assert len(adb.spans) == 3
+
+
+def test_async_frame_grabber_no_speculative_capture_after_slow_capture() -> None:
+    """Requests re-armed while a slow capture is in flight must be satisfied by that capture."""
+    adb = CountingAdb(capture_sec=0.12)
+    grabber = AsyncFrameGrabber(adb_client=adb, min_interval_sec=0.0)  # type: ignore[arg-type]
+    grabber.start()
+    seq = 0
+    for _ in range(3):
+        _, seq = grabber.get_frame(last_seq=seq, min_started_at=0.0)
+        time.sleep(0.2)  # Slow OCR step; no capture should run meanwhile
+    grabber.stop()
+    assert len(adb.spans) == 3
+
+
+def test_async_frame_grabber_leaves_idle_gap_between_captures() -> None:
+    """Pacing is measured from the end of the previous capture, so a slow capture
+    cannot eat the interval and run captures back-to-back."""
+    adb = CountingAdb(capture_sec=0.06)
+    grabber = AsyncFrameGrabber(adb_client=adb, min_interval_sec=0.05)  # type: ignore[arg-type]
+    grabber.start()
+    _consume(grabber, 0.4)
+    grabber.stop()
+
+    gaps = [nxt[0] - prev[1] for prev, nxt in zip(adb.spans, adb.spans[1:])]
+    assert gaps and min(gaps) >= 0.045, gaps
+
+
+def test_async_frame_grabber_interval_can_change_at_runtime() -> None:
+    adb = CountingAdb()
+    grabber = AsyncFrameGrabber(adb_client=adb, min_interval_sec=0.0)  # type: ignore[arg-type]
+    grabber.start()
+    grabber.set_min_interval(0.1)
+    _consume(grabber, 0.35)
+    grabber.stop()
+    gaps = [nxt[0] - prev[1] for prev, nxt in zip(adb.spans, adb.spans[1:])]
+    assert gaps and min(gaps) >= 0.095, gaps
+
+
+@pytest.mark.parametrize(
+    "state,paused,expected",
+    [
+        (BotState.SCANNING, False, 0.25),
+        (BotState.ENTERING, False, 0.25),
+        (BotState.VERIFYING_OUTCOME, False, 0.25),
+        (BotState.ENTERED_WAITING, False, 1.0),
+        (BotState.SCANNING, True, 1.0),
+    ],
+)
+def test_capture_interval_slows_when_nothing_is_time_critical(state: BotState, paused: bool, expected: float) -> None:
+    behavior = {"poll_interval_sec": 0.25, "idle_poll_interval_sec": 1.0}
+    assert capture_interval_for(state, paused, behavior) == expected
+
+
+def test_out_of_memory_is_detected_through_exception_chain() -> None:
+    """cv2 surfaces numpy OOM as SystemError chained from MemoryError (seen in live crash logs)."""
+    try:
+        try:
+            raise MemoryError("Unable to allocate 1.07 MiB")
+        except MemoryError as inner:
+            raise SystemError("<built-in function merge> returned a result with an exception set") from inner
+    except SystemError as exc:
+        assert is_out_of_memory(exc)
+    assert is_out_of_memory(RuntimeError("[ONNXRuntimeError] : 6 : RUNTIME_EXCEPTION : bad allocation"))
+    assert not is_out_of_memory(RuntimeError("ONNXRuntime inference failed."))
 
 
 def test_adb_client_touchscreen_swipe_flag(monkeypatch) -> None:

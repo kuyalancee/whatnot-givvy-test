@@ -16,7 +16,7 @@ import yaml
 from src.adb_client import AdbClient, AdbError
 from src.bluestacks_window import find_bluestacks_window
 from src.debug_overlay import DebugOverlay
-from src.state_machine import GiveawayStateMachine, RunMode, StepSnapshot
+from src.state_machine import BotState, GiveawayStateMachine, RunMode, StepSnapshot
 from src.vision import VisionDetector
 
 try:
@@ -26,7 +26,13 @@ except ImportError:  # pragma: no cover - Windows only
 
 
 class AsyncFrameGrabber:
-    """Continuously captures ADB frames on a background thread with serialization and pacing."""
+    """Captures ADB frames on demand on a background thread with serialization and pacing.
+
+    Frames are captured only when `get_frame` asks for one: every `screencap` permanently leaks
+    ~2 MB of commit inside BlueStacks HD-Player, so speculative frames that the main loop never
+    reads (e.g. while it is busy with OCR) eventually exhaust system memory. `min_interval_sec`
+    is an idle gap measured from the end of the previous capture.
+    """
 
     def __init__(
         self,
@@ -39,9 +45,11 @@ class AsyncFrameGrabber:
         self._min_interval_sec = max(0.0, float(min_interval_sec))
         self._lock = threading.Lock()
         self._new_frame_event = threading.Event()
+        self._request_event = threading.Event()
         self._stop_event = threading.Event()
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_started_at: float = 0.0
+        self._last_capture_end: float = 0.0
         self._seq: int = 0
         self._last_error: Optional[Exception] = None
         self._thread = threading.Thread(target=self._run, name="AdbFrameGrabber", daemon=True)
@@ -51,32 +59,45 @@ class AsyncFrameGrabber:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._request_event.set()
         self._new_frame_event.set()
         self._thread.join(timeout=2.0)
 
+    def set_min_interval(self, min_interval_sec: float) -> None:
+        self._min_interval_sec = max(0.0, float(min_interval_sec))
+
     def _run(self) -> None:
         while not self._stop_event.is_set():
+            self._request_event.wait()
+            if self._stop_event.is_set():
+                break
+
+            remaining = self._min_interval_sec - (time.monotonic() - self._last_capture_end)
+            if remaining > 0.0 and self._stop_event.wait(remaining):
+                break
+
             started_at = time.monotonic()
             try:
                 frame = self._adb.screencap()
             except Exception as exc:  # pragma: no cover - runtime ADB recovery
+                self._last_capture_end = time.monotonic()
                 with self._lock:
                     self._last_error = exc
+                    self._request_event.clear()
+                    self._new_frame_event.set()
                 self._stop_event.wait(0.5)
                 continue
+            self._last_capture_end = time.monotonic()
 
             with self._lock:
                 self._latest_frame = frame
                 self._latest_started_at = started_at
                 self._seq += 1
                 self._last_error = None
+                # Requests re-armed while this capture ran are satisfied by it; a consumer that
+                # needs something newer (e.g. input landed mid-capture) re-requests on its next poll.
+                self._request_event.clear()
                 self._new_frame_event.set()
-
-            if self._min_interval_sec > 0.0:
-                elapsed = time.monotonic() - started_at
-                remaining = self._min_interval_sec - elapsed
-                if remaining > 0.0:
-                    self._stop_event.wait(remaining)
 
     def get_frame(self, last_seq: int, min_started_at: float, timeout_sec: float = 2.0) -> tuple[np.ndarray, int]:
         """Wait for a frame strictly newer than `last_seq` and captured after `min_started_at`."""
@@ -91,6 +112,7 @@ class AsyncFrameGrabber:
                     return self._latest_frame, self._seq
                 err = self._last_error
                 self._new_frame_event.clear()
+            self._request_event.set()
 
             if err is not None and time.monotonic() >= deadline:
                 raise err
@@ -102,6 +124,26 @@ class AsyncFrameGrabber:
                         return self._latest_frame, self._seq
                 raise AdbError("Timed out waiting for ADB frame capture.")
         raise AdbError("Frame grabber stopped.")
+
+
+def capture_interval_for(state: BotState, paused: bool, behavior: dict) -> float:
+    """Capture pacing: fast while hunting/entering giveaways, slow while nothing is time-critical."""
+    fast = float(behavior.get("poll_interval_sec", 0.25))
+    if paused or state == BotState.ENTERED_WAITING:
+        return max(fast, float(behavior.get("idle_poll_interval_sec", 1.0)))
+    return fast
+
+
+def is_out_of_memory(exc: BaseException) -> bool:
+    """True if `exc` (or anything in its cause/context chain) is an allocation failure."""
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, MemoryError) or "bad allocation" in str(cur).lower():
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 def _poll_console_hotkey() -> Optional[str]:
@@ -210,6 +252,7 @@ def main() -> int:
 
     paused = False
     last_seq = 0
+    exit_code = 0
     consecutive_adb_errors = 0
     logger.info(
         "Started Whatnot Giveaway Bot | mode=%s | dry_run=%s | pie64=%s | blocked_hosts=%d | Hotkeys: [m]=toggle stay/hop, [p]=pause, [q]=quit",
@@ -222,6 +265,7 @@ def main() -> int:
     try:
         while True:
             t0 = time.monotonic()
+            grabber.set_min_interval(capture_interval_for(bot.state, paused, config["behavior"]))
             try:
                 frame, last_seq = grabber.get_frame(last_seq=last_seq, min_started_at=bot.last_input_at)
                 if not paused:
@@ -250,6 +294,16 @@ def main() -> int:
                     pass
                 time.sleep(backoff)
                 continue
+            except Exception as exc:
+                if not is_out_of_memory(exc):
+                    raise
+                logger.error(
+                    "Windows is out of memory (%s). BlueStacks HD-Player leaks memory on every screencap; "
+                    "restart BlueStacks to reclaim it, then relaunch the bot.",
+                    exc,
+                )
+                exit_code = 1
+                break
 
             cmd = None
             if overlay is not None:
@@ -290,7 +344,7 @@ def main() -> int:
             bot.stats.ended_streams_skipped,
             bot.stats.stalls_recovered,
         )
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

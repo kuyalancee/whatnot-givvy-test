@@ -21,6 +21,9 @@ behavior:
   stale_frame_timeout_sec: 20.0
   # Polling cadence & screencap pacing in seconds
   poll_interval_sec: 0.25
+  # Slower capture pacing while paused or waiting on an entered giveaway. Every screencap
+  # leaks ~2 MB inside BlueStacks HD-Player until it restarts, so fewer captures = longer runs.
+  idle_poll_interval_sec: 1.0
   # In HOP mode, after at least N hops down, randomly choose UP vs DOWN on each hop
   min_down_hops_before_random: 1
   random_up_chance: 0.70

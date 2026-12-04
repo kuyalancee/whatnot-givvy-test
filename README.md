@@ -28,8 +28,8 @@ python -m pip install -r requirements.txt
 3. have instance open and be in stream
 4. terminal (hop default):
 ```powershell
-   python main.py --debug
-   python main.py --debug --pie64   # for Pie 64-bit instances
+   python main.py 
+   python main.py --debug  # to display debug window
 ```
 
 ### controls:
@@ -42,4 +42,5 @@ can config params on config.yaml
 ### possible problems?
 - giveaway text in the stream itself messes up OCR?
 - fast "sudden death" wheels dont give OCR + delay enough time to enter the giveaway -> find a way to optimize (?)
+- mem leaks slowly as OCR engine is left running for a long time, same with Bluestacks instance itself
 - more tbd

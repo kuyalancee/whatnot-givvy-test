@@ -16,8 +16,8 @@ behavior:
   no_giveaway_timeout_stay_sec: 15.0
   # Seconds to wait after entering a giveaway before assuming the stream stalled and hopping
   entered_max_wait_sec: 330.0
-  # Grace window when checkmark disappears (e.g., masked by "Selecting Winner" banner)
-  outcome_verify_sec: 14.0
+  # Grace window when checkmark disappears (e.g., masked by "Selecting Winner" or break wheel)
+  outcome_verify_sec: 20.0
   # Seconds of unchanged video frames before treating stream as frozen/ended
   stale_frame_timeout_sec: 20.0
   # Polling cadence & screencap pacing in seconds

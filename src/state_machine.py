@@ -555,6 +555,15 @@ class GiveawayStateMachine:
         pill: PillDetection,
         state_elapsed: float,
     ) -> None:
+        verify_window = float(self.beh.get("outcome_verify_sec", 20.0))
+        pending_pill = (
+            pill.raw_state in (PillState.CHECKMARK, PillState.GIFT)
+            and pill.confirmed_state == PillState.NONE
+        )
+        if pending_pill and state_elapsed < verify_window + 3.0:
+            # Skip slow banner OCR while a returning checkmark or reset gift pill awaits 2-frame confirmation
+            return
+
         banner = self.vision.detect_banner_status(frame)
         self._last_banner_detect = banner
 
@@ -588,7 +597,6 @@ class GiveawayStateMachine:
         ):
             return
 
-        verify_window = float(self.beh.get("outcome_verify_sec", 14.0))
         if pill.confirmed_state == PillState.GIFT:
             if self.mode == RunMode.HOP:
                 self._transition(BotState.HOPPING, "Cycle reset detected -> hopping")

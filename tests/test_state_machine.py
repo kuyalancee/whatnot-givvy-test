@@ -762,3 +762,58 @@ def test_entering_timeout_tap_avoids_chat_zone(config: dict) -> None:
     # Must tap right-side neutral clear space, NOT center (0.50, 0.50) chat rows or heart (<=421)
     assert int(540 * 0.79) <= tx <= int(540 * 0.84)
     assert int(960 * 0.38) <= ty <= int(960 * 0.50)
+
+
+def test_verifying_outcome_waits_20s_and_fast_confirms_returning_checkmark(config: dict) -> None:
+    """Break wheels that mask the checkmark for ~15-20s must not lose a returning checkmark to OCR lag."""
+    assert float(config["behavior"]["outcome_verify_sec"]) == 20.0
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    vis.ocr_clock = clock
+    vis.ocr_cost_sec = 0.8
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    # Confirmed checkmark -> ENTERED_WAITING -> masked for >= 2s -> VERIFYING_OUTCOME
+    vis.raw_pill = PillState.CHECKMARK
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERED_WAITING
+
+    vis.raw_pill = PillState.NONE
+    clock.advance(2.5)
+    bot.step()
+    assert bot.state == BotState.VERIFYING_OUTCOME
+
+    # At 15s (past old 14s limit), break wheel may still be finishing -> stay verifying
+    clock.advance(15.0)
+    bot.step()
+    assert bot.state == BotState.VERIFYING_OUTCOME
+
+    # Checkmark returns right near the 20s deadline (t=19.7s): frame 1 skips slow banner OCR so frame 2 confirms cleanly
+    clock.advance(19.7 - (clock() - bot.state_entered_at))
+    vis.ocr_calls.clear()
+    vis.raw_pill = PillState.CHECKMARK
+    bot.step()
+    assert bot.state == BotState.VERIFYING_OUTCOME
+    assert vis.ocr_calls == []
+
+    clock.advance(0.4)  # Now at 20.1s elapsed, frame 2 confirms CHECKMARK and restores ENTERED_WAITING
+    bot.step()
+    assert bot.state == BotState.ENTERED_WAITING
+    assert len(ctrl.swipes) == 0
+
+
+def test_verifying_outcome_pending_checkmark_respects_bounded_timeout(config: dict) -> None:
+    """A perpetually flickering unconfirmed checkmark past verify_window + 3s must still hop cleanly."""
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    bot._transition(BotState.VERIFYING_OUTCOME, "Checkmark vanished")
+    clock.advance(23.5)
+    vis.raw_pill = PillState.CHECKMARK
+    vis.debouncer.update(PillState.NONE)  # Force raw CHECKMARK without 2-frame confirmation
+    bot.step()
+    assert bot.state == BotState.HOPPING

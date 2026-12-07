@@ -17,7 +17,7 @@ from src.adb_client import AdbClient, AdbError
 from src.bluestacks_window import find_bluestacks_window
 from src.debug_overlay import DebugOverlay
 from src.state_machine import BotState, GiveawayStateMachine, RunMode, StepSnapshot
-from src.vision import VisionDetector
+from src.vision import OcrFatalError, VisionDetector, is_out_of_memory
 
 try:
     import msvcrt
@@ -132,18 +132,6 @@ def capture_interval_for(state: BotState, paused: bool, behavior: dict) -> float
     if paused or state == BotState.ENTERED_WAITING:
         return max(fast, float(behavior.get("idle_poll_interval_sec", 1.0)))
     return fast
-
-
-def is_out_of_memory(exc: BaseException) -> bool:
-    """True if `exc` (or anything in its cause/context chain) is an allocation failure."""
-    seen: set[int] = set()
-    cur: Optional[BaseException] = exc
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        if isinstance(cur, MemoryError) or "bad allocation" in str(cur).lower():
-            return True
-        cur = cur.__cause__ or cur.__context__
-    return False
 
 
 def _poll_console_hotkey() -> Optional[str]:
@@ -295,15 +283,19 @@ def main() -> int:
                 time.sleep(backoff)
                 continue
             except Exception as exc:
-                if not is_out_of_memory(exc):
-                    raise
-                logger.error(
-                    "Windows is out of memory (%s). BlueStacks HD-Player leaks memory on every screencap; "
-                    "restart BlueStacks to reclaim it, then relaunch the bot.",
-                    exc,
-                )
-                exit_code = 1
-                break
+                if is_out_of_memory(exc):
+                    logger.error(
+                        "Windows is out of memory (%s). BlueStacks HD-Player leaks memory on every screencap; "
+                        "restart BlueStacks to reclaim it, then relaunch the bot.",
+                        exc,
+                    )
+                    exit_code = 1
+                    break
+                if isinstance(exc, OcrFatalError):
+                    logger.error("%s; shutting down cleanly.", exc)
+                    exit_code = 1
+                    break
+                raise
 
             cmd = None
             if overlay is not None:

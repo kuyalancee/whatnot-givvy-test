@@ -39,6 +39,24 @@ class BannerStatus(str, Enum):
     STREAM_ENDED = "stream_ended"
 
 
+class OcrFatalError(RuntimeError):
+    """Raised when RapidOCR fails repeatedly without recovery."""
+
+
+def is_out_of_memory(exc: BaseException) -> bool:
+    """True if `exc` (or anything in its cause/context chain) is an allocation failure."""
+    markers = ("bad allocation", "unable to allocate", "insufficient memory")
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        msg = str(cur).lower()
+        if isinstance(cur, MemoryError) or any(tok in msg for tok in markers):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 @dataclass(frozen=True)
 class PillDetection:
     raw_state: PillState
@@ -155,6 +173,7 @@ class VisionDetector:
 
         self.debouncer = FrameDebouncer(int(vision_cfg.get("confirm_frames", 2)))
         self._ocr_engine = None  # Lazy-loaded to keep non-OCR startup instant
+        self._consecutive_ocr_failures = 0
 
         self._gift_glyph, self._gift_base_w, self._gift_is_native = self._load_glyph_template(
             native_name="gift_glyph.png",
@@ -281,10 +300,19 @@ class VisionDetector:
         try:
             result, _ = self.ocr(bgr)
         except Exception as exc:
+            # Propagate OS allocation failures immediately instead of looping ONNX model reloads into SIGSEGV.
+            if is_out_of_memory(exc):
+                raise
+            self._consecutive_ocr_failures += 1
             logger.warning("RapidOCR inference failed (%s); resetting OCR session.", exc)
             self._ocr_engine = None
             gc.collect()
+            if self._consecutive_ocr_failures >= 3:
+                raise OcrFatalError(
+                    f"RapidOCR failed {self._consecutive_ocr_failures} times consecutively: {exc}"
+                ) from exc
             return []
+        self._consecutive_ocr_failures = 0
         if not result:
             return []
         return result

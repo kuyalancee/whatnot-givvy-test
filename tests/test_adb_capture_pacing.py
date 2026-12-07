@@ -154,7 +154,14 @@ def test_out_of_memory_is_detected_through_exception_chain() -> None:
     except SystemError as exc:
         assert is_out_of_memory(exc)
     assert is_out_of_memory(RuntimeError("[ONNXRuntimeError] : 6 : RUNTIME_EXCEPTION : bad allocation"))
+    assert is_out_of_memory(
+        RuntimeError(
+            "[ONNXRuntimeError] : 1 : FAIL : Load model from ch_PP-OCRv3_rec_infer.onnx failed:bad allocation"
+        )
+    )
+    assert is_out_of_memory(RuntimeError("Unable to allocate 4.22 MiB for an array with shape (384, 960, 3)"))
     assert not is_out_of_memory(RuntimeError("ONNXRuntime inference failed."))
+    assert not is_out_of_memory(RuntimeError("ONNXRuntime inferece failed."))
 
 
 def test_adb_client_touchscreen_swipe_flag(monkeypatch) -> None:

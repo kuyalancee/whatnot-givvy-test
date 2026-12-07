@@ -11,6 +11,7 @@ import yaml
 from src.vision import (
     BannerStatus,
     ModalAction,
+    OcrFatalError,
     PillState,
     VisionDetector,
     crop_bluestacks_screenshot,
@@ -269,18 +270,76 @@ def test_poll_close_x_detection(detector: VisionDetector) -> None:
 
 
 def test_run_ocr_recovers_after_inference_error(detector: VisionDetector) -> None:
-    class BrokenOcr:
+    class FlakyOcr:
+        def __init__(self) -> None:
+            self.calls = 0
+
         def __call__(self, _img):
-            raise RuntimeError("ONNXRuntime inference failed: bad allocation")
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("ONNXRuntime inferece failed.")
+            return [], None
 
     original_ocr = detector._ocr_engine
-    detector._ocr_engine = BrokenOcr()
+    flaky = FlakyOcr()
+    detector._ocr_engine = flaky
     try:
         dummy = _load_viewport("no_giveaways_running.png")[:64, :64]
         assert detector._run_ocr(dummy) == []
         assert detector._ocr_engine is None  # Engine reset so next call rebuilds cleanly
+        detector._ocr_engine = flaky
+        assert detector._run_ocr(dummy) == []
+        assert detector._consecutive_ocr_failures == 0
     finally:
         detector._ocr_engine = original_ocr
+        detector._consecutive_ocr_failures = 0
+
+
+def test_run_ocr_reraises_out_of_memory_immediately(detector: VisionDetector) -> None:
+    """OOM / 'bad allocation' must propagate immediately so main() exits cleanly instead of segfaulting."""
+
+    class OomOcr:
+        def __call__(self, _img):
+            raise RuntimeError(
+                "[ONNXRuntimeError] : 2 : INVALID_ARGUMENT : Load model from ch_PP-OCRv3_rec_infer.onnx "
+                "failed:Failed to load model with error: bad allocation"
+            )
+
+    original_ocr = detector._ocr_engine
+    oom_engine = OomOcr()
+    detector._ocr_engine = oom_engine
+    try:
+        dummy = _load_viewport("no_giveaways_running.png")[:64, :64]
+        with pytest.raises(RuntimeError, match="bad allocation"):
+            detector._run_ocr(dummy)
+        assert detector._ocr_engine is oom_engine  # Do not drop session and force another OOM reload
+    finally:
+        detector._ocr_engine = original_ocr
+        detector._consecutive_ocr_failures = 0
+
+
+def test_run_ocr_stops_after_consecutive_failures(detector: VisionDetector) -> None:
+    """Repeated non-OOM ONNX errors must stop resetting after 3 consecutive failures instead of looping."""
+
+    class AlwaysFailOcr:
+        def __call__(self, _img):
+            raise RuntimeError("ONNXRuntime inferece failed.")
+
+    original_ocr = detector._ocr_engine
+    fail_engine = AlwaysFailOcr()
+    try:
+        dummy = _load_viewport("no_giveaways_running.png")[:64, :64]
+        detector._consecutive_ocr_failures = 0
+        for _ in range(2):
+            detector._ocr_engine = fail_engine
+            assert detector._run_ocr(dummy) == []
+            assert detector._ocr_engine is None
+        detector._ocr_engine = fail_engine
+        with pytest.raises(OcrFatalError, match="ONNXRuntime inferece failed"):
+            detector._run_ocr(dummy)
+    finally:
+        detector._ocr_engine = original_ocr
+        detector._consecutive_ocr_failures = 0
 
 
 def test_enter_modal_fallback_ignores_chat_chatter(

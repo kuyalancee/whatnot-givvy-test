@@ -41,7 +41,7 @@ vision:
   native_refs_dir: "refs/native"
   # Sobel gradient magnitude template matching thresholds
   gift_sobel_threshold: 0.63
-  check_sobel_threshold: 0.70
+  check_sobel_threshold: 0.60
   poll_sobel_threshold: 0.65
   # Consecutive frames required to confirm gift or checkmark detection
   confirm_frames: 2

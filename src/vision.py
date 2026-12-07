@@ -166,7 +166,7 @@ class VisionDetector:
         self.ref_viewport_width = int(bs_cfg.get("ref_viewport_width", 535))
 
         self.gift_threshold = float(vision_cfg.get("gift_sobel_threshold", 0.68))
-        self.check_threshold = float(vision_cfg.get("check_sobel_threshold", 0.70))
+        self.check_threshold = float(vision_cfg.get("check_sobel_threshold", 0.60))
         self.poll_threshold = float(vision_cfg.get("poll_sobel_threshold", 0.65))
         self.glyph_scales = [float(s) for s in vision_cfg.get("glyph_scales", [1.0, 1.65])]
         self.rois = vision_cfg["rois"]

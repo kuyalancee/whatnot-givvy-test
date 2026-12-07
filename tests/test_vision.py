@@ -41,6 +41,7 @@ def _load_viewport(filename: str):
         ("540x960_GiftCard_NotEntered.png", PillState.GIFT),
         ("entered_whole_screen.png", PillState.CHECKMARK),
         ("gift_card_entered_whole_screen.png", PillState.CHECKMARK),
+        ("540x960_GiftCard_Entered.png", PillState.CHECKMARK),
         ("no_giveaways_running.png", PillState.NONE),
         ("selecting_winner.png", PillState.NONE),
         ("giveaway_winner.png", PillState.NONE),

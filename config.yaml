@@ -35,13 +35,14 @@ behavior:
     - "hudson_hobby"
     - "wittyfox"
     - "dienuhmike"
-    - "humbletcg_"
     - "screenworkstcg"
     - "mitchfrom"
     - "bluehorizontcg"
     - "firefistcollectibles"
     - "bignicbandit"
     - "master_c_and_c"
+    - "z87"
+    - "goingmerrytcg"
   # Post-action settle delays (seconds)
   post_tap_pill_wait_sec: 0.85
   post_enter_wait_sec: 1.0

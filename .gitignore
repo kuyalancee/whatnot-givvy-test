@@ -1,5 +1,6 @@
 # Personal notes / vault
 kb_vault/
+config.yaml
 
 # Python caches & artifacts
 __pycache__/

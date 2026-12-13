@@ -8,7 +8,7 @@ import time
 import numpy as np
 import pytest
 
-from main import AsyncFrameGrabber, capture_interval_for, is_out_of_memory
+from main import AsyncFrameGrabber, capture_interval_for, is_out_of_memory, recover_if_external_app
 from src.adb_client import AdbClient
 from src.state_machine import BotState
 
@@ -187,3 +187,49 @@ def test_adb_client_touchscreen_swipe_flag(monkeypatch) -> None:
     adb_pie64._screen_size = type("Size", (), {"width": 900, "height": 1600})()
     adb_pie64.swipe(500, 680, 580, 220, 600)
     assert recorded[-1] == ("shell", "input", "touchscreen", "swipe", "500", "680", "580", "220", "600")
+
+
+def test_adb_client_get_foreground_package_parses_dumpsys(monkeypatch) -> None:
+    adb = AdbClient("dummy.exe", "127.0.0.1:5555")
+    samples = [
+        b"  mCurrentFocus=Window{1619efc u0 com.whatnot_mobile/com.whatnot.MainActivity}\n",
+        b"  mCurrentFocus=null\n  mFocusedApp=ActivityRecord{abc u0 com.google.android.gms/.auth.uiflows.minutemaid.MinuteMaidActivity t665}\n",
+        b"  mCurrentFocus=Window{2ad610c u0 com.android.chrome/org.chromium.chrome.browser.firstrun.FirstRunActivity}\n",
+    ]
+    idx = 0
+
+    def fake_socket(_service: str, timeout: float = 5.0):
+        nonlocal idx
+        out = samples[idx]
+        idx += 1
+        return out
+
+    monkeypatch.setattr(adb, "_exec_adb_socket", fake_socket)
+    assert adb.get_foreground_package() == "com.whatnot_mobile"
+    assert adb.get_foreground_package() == "com.google.android.gms"
+    assert adb.get_foreground_package() == "com.android.chrome"
+
+
+def test_recover_if_external_app_only_backs_out_of_non_whatnot() -> None:
+    class FakeAdb:
+        def __init__(self, pkg: str | None) -> None:
+            self.pkg = pkg
+            self.backs = 0
+
+        def get_foreground_package(self) -> str | None:
+            return self.pkg
+
+        def back(self) -> None:
+            self.backs += 1
+
+    # Never call back() inside Whatnot or when unknown
+    for safe_pkg in ("com.whatnot_mobile", None):
+        adb_ok = FakeAdb(safe_pkg)
+        assert recover_if_external_app(adb_ok, sleeper=lambda _: None) is None  # type: ignore[arg-type]
+        assert adb_ok.backs == 0
+
+    # Back out of Chrome / Google Sign-In / Play Store redirects
+    for ext_pkg in ("com.android.chrome", "com.google.android.gms", "com.android.vending"):
+        adb_ext = FakeAdb(ext_pkg)
+        assert recover_if_external_app(adb_ext, sleeper=lambda _: None) == ext_pkg  # type: ignore[arg-type]
+        assert adb_ext.backs == 1

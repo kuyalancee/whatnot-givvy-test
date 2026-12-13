@@ -134,6 +134,33 @@ def capture_interval_for(state: BotState, paused: bool, behavior: dict) -> float
     return fast
 
 
+EXTERNAL_REDIRECT_PACKAGES = frozenset(
+    {
+        "com.android.chrome",
+        "com.google.android.gms",
+        "com.android.vending",
+        "com.bluestacks.gamecenter",
+        "com.android.browser",
+    }
+)
+
+
+def recover_if_external_app(
+    adb: AdbClient,
+    *,
+    dry_run: bool = False,
+    sleeper=time.sleep,
+) -> Optional[str]:
+    """Back out if Whatnot redirected into an external browser, Google Sign-In, or Play Store."""
+    pkg = adb.get_foreground_package()
+    if pkg not in EXTERNAL_REDIRECT_PACKAGES:
+        return None
+    if not dry_run:
+        adb.back()
+        sleeper(0.6)
+    return pkg
+
+
 def _poll_console_hotkey() -> Optional[str]:
     if msvcrt is None or not msvcrt.kbhit():
         return None
@@ -242,6 +269,7 @@ def main() -> int:
     last_seq = 0
     exit_code = 0
     consecutive_adb_errors = 0
+    last_focus_check_at = 0.0
     logger.info(
         "Started Whatnot Giveaway Bot | mode=%s | dry_run=%s | pie64=%s | blocked_hosts=%d | Hotkeys: [m]=toggle stay/hop, [p]=pause, [q]=quit",
         bot.mode.value.upper(),
@@ -258,6 +286,19 @@ def main() -> int:
                 frame, last_seq = grabber.get_frame(last_seq=last_seq, min_started_at=bot.last_input_at)
                 if not paused:
                     snap = bot.step(frame)
+                    now_m = time.monotonic()
+                    if now_m - last_focus_check_at >= 5.0:
+                        last_focus_check_at = now_m
+                        ext_pkg = recover_if_external_app(adb, dry_run=args.dry_run)
+                        if ext_pkg is not None:
+                            logger.warning(
+                                "Detected external redirect app '%s'; %s to return to Whatnot.",
+                                ext_pkg,
+                                "[DRY-RUN] would send BACK" if args.dry_run else "sent BACK",
+                            )
+                            if not args.dry_run:
+                                bot.last_input_at = time.monotonic()
+                                bot.vision.debouncer.reset()
                 else:
                     snap = StepSnapshot(
                         state=bot.state,

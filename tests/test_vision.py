@@ -364,3 +364,31 @@ def test_enter_modal_fallback_ignores_chat_chatter(
     clean_modal = detector.detect_enter_modal(frame, allow_full_roi_fallback=True)
     assert clean_modal.action == ModalAction.ENTER_BUTTON
     assert clean_modal.button_center is not None
+
+
+def test_detect_banner_status_ignores_split_tokens_and_chat_questions(
+    detector: VisionDetector, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unrelated 'Giveaway' + 'winner' fragments or chat questions must not fake GIVEAWAY_WINNER."""
+    frame = _load_viewport("no_giveaways_running.png")
+
+    split_hits = [
+        ([[400.0, 120.0], [490.0, 120.0], [490.0, 145.0], [400.0, 145.0]], "Giveaway", 0.99),
+        ([[80.0, 160.0], [260.0, 160.0], [260.0, 185.0], [80.0, 185.0]], "winner", 0.96),
+    ]
+    monkeypatch.setattr(detector, "_run_ocr", lambda _img: split_hits)
+    assert detector.detect_banner_status(frame).status == BannerStatus.NONE
+
+    chat_hits = [
+        ([[60.0, 200.0], [320.0, 200.0], [320.0, 225.0], [60.0, 225.0]], "who won the giveaway?", 0.95),
+        ([[60.0, 230.0], [320.0, 230.0], [320.0, 255.0], [60.0, 255.0]], "i never won the giveaway", 0.95),
+    ]
+    monkeypatch.setattr(detector, "_run_ocr", lambda _img: chat_hits)
+    assert detector.detect_banner_status(frame).status == BannerStatus.NONE
+
+    winner_hits = [
+        ([[180.0, 70.0], [340.0, 70.0], [340.0, 95.0], [180.0, 95.0]], "Giveaway Winner", 0.99),
+        ([[160.0, 105.0], [360.0, 105.0], [360.0, 130.0], [160.0, 130.0]], "user won the giveaway!", 0.98),
+    ]
+    monkeypatch.setattr(detector, "_run_ocr", lambda _img: winner_hits)
+    assert detector.detect_banner_status(frame).status == BannerStatus.GIVEAWAY_WINNER

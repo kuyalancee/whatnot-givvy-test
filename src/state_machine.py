@@ -393,9 +393,9 @@ class GiveawayStateMachine:
         self.last_input_at = self.clock()
 
     def _tap_neutral(self, frame: np.ndarray, settle_sec: float = 0.3) -> None:
-        """Tap chat-free right-center video space to dismiss overlays without hitting chat rows or icons."""
+        """Tap empty space below giveaway modals/Terms & Conditions without hitting chat, icons, or bid buttons."""
         h, w = frame.shape[:2]
-        self.controller.tap(int(w * 0.815), int(h * 0.43), jitter_px=4)
+        self.controller.tap(int(w * 0.815), int(h * 0.58), jitter_px=4)
         self._settle_after_input(settle_sec)
 
     def _try_dismiss_another_time(
@@ -525,7 +525,9 @@ class GiveawayStateMachine:
             self._last_banner_check_at = now
             banner = self.vision.detect_banner_status(frame)
             self._last_banner_detect = banner
-            if banner.status in (BannerStatus.SELECTING_WINNER, BannerStatus.GIVEAWAY_WINNER):
+            if banner.status == BannerStatus.SELECTING_WINNER or (
+                banner.status == BannerStatus.GIVEAWAY_WINNER and pill.raw_state != PillState.CHECKMARK
+            ):
                 self._transition(BotState.VERIFYING_OUTCOME, f"Banner: {banner.status.value}")
                 return
             if banner.status == BannerStatus.STREAM_ENDED:
@@ -573,6 +575,11 @@ class GiveawayStateMachine:
             self._transition(BotState.HOPPING, "Stream ended during outcome check")
             return
 
+        # Two fresh post-transition checkmarks prove the entered giveaway is still active
+        if banner.status != BannerStatus.SELECTING_WINNER and pill.confirmed_state == PillState.CHECKMARK:
+            self._transition(BotState.ENTERED_WAITING, "Checkmark restored -> continue waiting")
+            return
+
         if banner.status == BannerStatus.GIVEAWAY_WINNER:
             if self.mode == RunMode.HOP:
                 self._transition(BotState.HOPPING, "Winner announced -> hopping")
@@ -580,11 +587,6 @@ class GiveawayStateMachine:
                 # Wait briefly for banner to clear before scanning for next giveaway
                 if state_elapsed >= 4.0:
                     self._transition(BotState.SCANNING, "Winner announced -> staying for next")
-            return
-
-        # Only restore to waiting if no winner/selecting banner is present and 2 fresh checkmarks confirm it
-        if banner.status == BannerStatus.NONE and pill.confirmed_state == PillState.CHECKMARK:
-            self._transition(BotState.ENTERED_WAITING, "Checkmark restored -> continue waiting")
             return
 
         if banner.status == BannerStatus.NONE and pill.raw_state == PillState.NONE and self._try_dismiss_poll(

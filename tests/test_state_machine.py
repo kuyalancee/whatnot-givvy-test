@@ -739,7 +739,7 @@ def test_default_swipes_avoid_chat_and_retry_clears_overlay(config: dict) -> Non
     assert len(ctrl.taps) == 1
     tx, ty = ctrl.taps[0]
     assert int(540 * 0.79) <= tx <= int(540 * 0.84)
-    assert int(960 * 0.38) <= ty <= int(960 * 0.50)
+    assert int(960 * 0.55) <= ty <= int(960 * 0.62)
     first_dur = ctrl.swipes[0][4]
     _rsx, _rsy, _rex, rey, retry_dur = ctrl.swipes[1]
     assert rey >= int(960 * 0.28)
@@ -759,9 +759,10 @@ def test_entering_timeout_tap_avoids_chat_zone(config: dict) -> None:
     assert bot.state == BotState.SCANNING
     assert len(ctrl.taps) == 1
     tx, ty = ctrl.taps[0]
-    # Must tap right-side neutral clear space, NOT center (0.50, 0.50) chat rows or heart (<=421)
+    # Must tap clear space BELOW gift-card modal Terms & Conditions (<=0.52) and ABOVE bid box (>=0.65),
+    # while staying right of chat/heart (<=421px) and left of toolbar (>=455px).
     assert int(540 * 0.79) <= tx <= int(540 * 0.84)
-    assert int(960 * 0.38) <= ty <= int(960 * 0.50)
+    assert int(960 * 0.55) <= ty <= int(960 * 0.62)
 
 
 def test_verifying_outcome_waits_20s_and_fast_confirms_returning_checkmark(config: dict) -> None:
@@ -817,3 +818,31 @@ def test_verifying_outcome_pending_checkmark_respects_bounded_timeout(config: di
     vis.debouncer.update(PillState.NONE)  # Force raw CHECKMARK without 2-frame confirmation
     bot.step()
     assert bot.state == BotState.HOPPING
+
+
+def test_active_checkmark_prevents_false_winner_announced_hop(config: dict) -> None:
+    """False GIVEAWAY_WINNER OCR from background/chat must not hop while an entered CHECKMARK is active."""
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    # Confirmed CHECKMARK in ENTERED_WAITING -> background GIVEAWAY_WINNER must be ignored while checkmark stays
+    vis.raw_pill = PillState.CHECKMARK
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERED_WAITING
+
+    clock.advance(2.0)
+    vis.banner_status = BannerStatus.GIVEAWAY_WINNER
+    bot.step()
+    assert bot.state == BotState.ENTERED_WAITING
+    assert len(ctrl.swipes) == 0
+
+    # Even if already in VERIFYING_OUTCOME, 2 fresh CHECKMARK frames restore ENTERED_WAITING over false banner
+    bot._transition(BotState.VERIFYING_OUTCOME, "Brief occlusion")
+    bot.step()  # raw=CHECKMARK (confirmed=NONE) -> waits for frame 2
+    assert bot.state == BotState.VERIFYING_OUTCOME
+    bot.step()  # confirmed=CHECKMARK -> restores ENTERED_WAITING instead of false "Winner announced -> hopping"
+    assert bot.state == BotState.ENTERED_WAITING
+    assert len(ctrl.swipes) == 0

@@ -566,12 +566,16 @@ class VisionDetector:
         ocr_img = preprocess_for_ocr(roi, scale=2.0)
         hits = self._run_ocr(ocr_img)
         texts = [txt.strip() for _, txt, _ in hits if txt.strip()]
-        combined = " ".join(texts).lower()
+        lowered_lines = [txt.lower() for txt in texts]
+        combined = " ".join(lowered_lines)
 
         status = BannerStatus.NONE
-        if any(k in combined for k in ("giveaway winner", "won the giveaway")):
+        if any(self._is_winner_banner_line(line) for line in lowered_lines):
             status = BannerStatus.GIVEAWAY_WINNER
-        elif "selecting winner" in combined or "drawing winner" in combined:
+        elif any(
+            "selecting winner" in line or "drawing winner" in line
+            for line in lowered_lines
+        ):
             status = BannerStatus.SELECTING_WINNER
         elif self._is_ended_text(combined):
             status = BannerStatus.STREAM_ENDED
@@ -732,6 +736,15 @@ class VisionDetector:
         if re.search(r"\b(cant|can't|wont|won't|did|how|why|anyone|someone|please|plz|help|you|u|i)\b", norm):
             return False
         return True
+
+    @staticmethod
+    def _is_winner_banner_line(line: str) -> bool:
+        """Match real winner banner lines while ignoring split-token merges and chat questions."""
+        if "?" in line:
+            return False
+        if re.search(r"\b(who|never|haven't|havent|didn't|didnt|anyone|if)\b", line):
+            return False
+        return "giveaway winner" in line or "won the giveaway" in line
 
     @staticmethod
     def _is_buyer_text(norm: str) -> bool:

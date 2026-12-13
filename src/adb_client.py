@@ -242,3 +242,22 @@ class AdbClient:
         res = self._run("shell", "input", "keyevent", "4")
         if res.returncode != 0:
             raise AdbError(f"ADB keyevent BACK failed: {res.stderr.strip()}")
+
+    def get_foreground_package(self) -> Optional[str]:
+        """Return the focused Android package name via `dumpsys window displays`, or None."""
+        data = self._exec_adb_socket("shell:dumpsys window displays")
+        if data is not None:
+            text = data.decode("utf-8", errors="replace")
+        else:
+            res = self._run("shell", "dumpsys", "window", "displays")
+            if res.returncode != 0:
+                return None
+            text = res.stdout or ""
+        for pattern in (
+            r"mCurrentFocus=Window\{[^\r\n]*?\s([a-zA-Z0-9_.]+)/",
+            r"mFocusedApp=ActivityRecord\{[^\r\n]*?\s([a-zA-Z0-9_.]+)/",
+        ):
+            match = re.search(pattern, text)
+            if match:
+                return match.group(1)
+        return None

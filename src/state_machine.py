@@ -115,7 +115,6 @@ class GiveawayStateMachine:
         self._known_stream_handle: Optional[str] = None
         self._stream_handle_checked: bool = False
         self.last_input_at: float = 0.0
-        self._stream_header_before_hop: Optional[np.ndarray] = None
         self._last_modal_detect: Optional[ModalDetection] = None
         self._last_banner_detect: Optional[BannerDetection] = None
         self._enter_attempts_on_stream: int = 0
@@ -686,7 +685,6 @@ class GiveawayStateMachine:
             return
 
         h, w = frame.shape[:2]
-        self._stream_header_before_hop = frame
         before_handle = self.vision.detect_streamer_handle(frame)
         sx, sy, ex, ey, dur = self._swipe_coords(w, h, direction)
 
@@ -716,7 +714,7 @@ class GiveawayStateMachine:
 
         after_handle = self.vision.detect_streamer_handle(after_frame)
         same_handle = VisionDetector.handles_match(before_handle, after_handle)
-        header_diff = self.vision.roi_diff(self._stream_header_before_hop, after_frame, "streamer_header")
+        header_diff = self.vision.roi_diff(frame, after_frame, "streamer_header")
         min_diff = float(self.vis_cfg.get("swipe_change_threshold", 4.5))
         same_stream = same_handle if same_handle is not None else (header_diff < min_diff)
 

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import weakref
 from pathlib import Path
 from typing import List, Optional, Tuple
+from unittest.mock import Mock
 
 import cv2
 import numpy as np
@@ -151,6 +153,55 @@ class StubVision:
 @pytest.fixture
 def config() -> dict:
     return yaml.safe_load((ROOT / "config.yaml.example").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("on_homepage", [True, False])
+def test_hop_releases_previous_stream_image(config: dict, on_homepage: bool) -> None:
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    if on_homepage:
+        vis.homepage_point = (120, 250)
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=clock.advance)
+    bot.state = BotState.HOPPING
+    frame = ctrl.screencap()
+    ref = weakref.ref(frame)
+    bot.step(frame)
+    del frame
+    assert ref() is None
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_pause_stops_captures_and_keeps_hotkeys_responsive(config: dict, monkeypatch, debug: bool) -> None:
+    import main
+
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=clock.advance)
+    grabber = Mock()
+    grabber.get_frame.side_effect = [(ctrl.screencap(), i) for i in (1, 2)]
+    overlay = Mock()
+    keys = iter(["pause", None, "toggle", "pause", "quit"])
+    argv = ["main.py", "--config", str(ROOT / "config.yaml.example")]
+    if debug:
+        argv.append("--debug")
+        overlay.poll_hotkey.side_effect = keys
+    monkeypatch.setattr("sys.argv", argv)
+    monkeypatch.setattr(main, "find_bluestacks_window", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main, "AdbClient", Mock())
+    monkeypatch.setattr(main, "VisionDetector", lambda _: vis)
+    monkeypatch.setattr(main, "GiveawayStateMachine", lambda *args, **kwargs: bot)
+    monkeypatch.setattr(main, "AsyncFrameGrabber", lambda **kwargs: grabber)
+    monkeypatch.setattr(main, "DebugOverlay", lambda **kwargs: overlay)
+    monkeypatch.setattr(main, "_poll_console_hotkey", lambda: None if debug else next(keys))
+    monkeypatch.setattr(main.time, "sleep", clock.advance)
+    assert main.main() == 0
+    assert bot.mode == RunMode.STAY
+    assert grabber.get_frame.call_count == 2
+    if debug:
+        assert overlay.render.call_count == 3  # Two live previews and one frozen pause indicator.
+        assert overlay.render.call_args_list[1].kwargs["paused"]
 
 
 def test_no_giveaway_mode_timeouts(config: dict) -> None:

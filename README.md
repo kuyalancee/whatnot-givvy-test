@@ -34,13 +34,43 @@ python -m pip install -r requirements.txt
 
 ### controls:
 - m: toggle hop/stay
-- p: pause/resume
+- p: pause/resume (stops captures and freezes the debug preview)
 - q: quit
 
-can config params on config.yaml
+### Memory use during long sessions
+
+If `HD-Player.exe` keeps growing, try **window capture**. It reads the Android display inside
+BlueStacks and skips ADB screenshots, including after swipes. ADB still handles touch input
+and reports the Android resolution. The default stays `--capture adb`.
+
+Set `bluestacks.window_title` in `config.yaml` to the full, unique title of the instance
+at `bluestacks.adb_serial`. Keep the window restored and close to its Android resolution.
+First verify that the debug preview shows the right instance and the markers line up.
+
+```powershell
+python main.py --capture window --dry-run --debug
+```
+
+Press `q` to exit the preview. To run with input enabled, use `python main.py --capture window`.
+Window capture stops on a minimized, missing, blank or wrong-aspect display. If your renderer
+doesn't support it, use `--capture adb`. In ADB mode, increasing `behavior.idle_poll_interval_sec`
+reduces screenshots while waiting and may delay detection of the outcome.
+
+To compare sessions, check private memory for Python and BlueStacks separately after OCR
+warms up. Run this command periodically in a second PowerShell terminal and compare the same
+process IDs. The working set can shrink while private memory is growing.
+
+```powershell
+Get-Process -Name python,HD-Player | Select-Object ProcessName,Id,
+    @{Name='PrivateMiB'; Expression={[math]::Round($_.PrivateMemorySize64 / 1MB)}},
+    @{Name='WorkingSetMiB'; Expression={[math]::Round($_.WorkingSet64 / 1MB)}}
+```
+
+For lower Python peak memory, try `ocr_threads: 2` under `vision` in `config.yaml`.
+The default of `0` lets ONNX Runtime choose the thread count. A low limit can slow OCR.
+Switching capture methods won't release memory already held by a running emulator.
 
 ### possible problems?
 - giveaway text in the stream itself messes up OCR?
 - fast "sudden death" wheels dont give OCR + delay enough time to enter the giveaway -> find a way to optimize (?)
-- mem leaks slowly as OCR engine is left running for a long time, same with Bluestacks instance itself
 - more tbd

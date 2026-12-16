@@ -32,6 +32,54 @@ def _load_viewport(filename: str):
     return crop_bluestacks_screenshot(img)
 
 
+@pytest.mark.parametrize("threads", [None, 2])
+def test_ocr_limits_reach_both_onnx_sessions(monkeypatch: pytest.MonkeyPatch, threads) -> None:
+    import onnxruntime as ort
+
+    # Observe the actual models, including RapidOCR versions that import the class by name.
+    sessions = []
+    original = ort.InferenceSession.__init__
+
+    def record_options(session, *args, **kwargs):
+        original(session, *args, **kwargs)
+        sessions.append(session.get_session_options())
+
+    monkeypatch.setattr(ort.InferenceSession, "__init__", record_options)
+    cfg = yaml.safe_load((ROOT / "config.yaml.example").read_text(encoding="utf-8"))
+    if threads is None:
+        cfg["vision"].pop("ocr_threads", None)
+    else:
+        cfg["vision"]["ocr_threads"] = threads
+    vision = VisionDetector(cfg)
+    engine = vision.ocr
+    assert vision.ocr is engine
+    assert len(sessions) >= 2
+    for options in sessions:
+        assert options.intra_op_num_threads == (threads or 0)
+        assert options.inter_op_num_threads == 1
+        assert not options.enable_mem_pattern
+        assert not options.enable_cpu_mem_arena
+
+
+@pytest.mark.parametrize(
+    "filename,expected",
+    [
+        ("unentered_whole_screen.png", PillState.GIFT),
+        ("entered_whole_screen.png", PillState.CHECKMARK),
+        ("no_giveaways_running.png", PillState.NONE),
+    ],
+)
+def test_window_frame_in_android_coordinates(detector: VisionDetector, filename: str, expected: PillState) -> None:
+    from src.adb_client import ScreenSize
+    from src.bluestacks_window import android_frame
+
+    # Existing BlueStacks desktop captures include chrome. Only the child surface is sent to CV.
+    surface = cv2.cvtColor(_load_viewport(filename), cv2.COLOR_BGR2BGRA)
+    frame = android_frame(surface, ScreenSize(540, 960))
+    assert frame.shape == (960, 540, 3)
+    assert detector.detect_pill(frame, use_debouncer=False).raw_state == expected
+
+
 @pytest.mark.parametrize(
     "filename,expected",
     [
@@ -364,6 +412,24 @@ def test_enter_modal_fallback_ignores_chat_chatter(
     clean_modal = detector.detect_enter_modal(frame, allow_full_roi_fallback=True)
     assert clean_modal.action == ModalAction.ENTER_BUTTON
     assert clean_modal.button_center is not None
+
+
+@pytest.mark.parametrize("width,height", [(540, 960), (900, 1600)])
+def test_modal_fallback_maps_capped_ocr_to_android_pixels(detector, monkeypatch, width, height) -> None:
+    # Use a viewport without white capsules so the full ROI fallback handles the synthetic OCR hit.
+    frame = cv2.resize(_load_viewport("no_giveaways_running.png"), (width, height))
+
+    def centered_cta(image):
+        h, w = image.shape[:2]
+        assert max(h, w) == 960
+        box = [[w * x, h * y] for x, y in [(0.3, 0.45), (0.7, 0.45), (0.7, 0.55), (0.3, 0.55)]]
+        return [(box, "Enter Giveaway", 0.99)]
+
+    monkeypatch.setattr(detector, "_run_ocr", centered_cta)
+    result = detector.detect_enter_modal(frame)
+    assert result.action == ModalAction.ENTER_BUTTON
+    x, y, w, h = detector.rois["enter_modal"]
+    assert result.button_center == pytest.approx(((x + w / 2) * width, (y + h / 2) * height), abs=1.5)
 
 
 def test_detect_banner_status_ignores_split_tokens_and_chat_questions(

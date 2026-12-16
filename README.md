@@ -37,7 +37,7 @@ python -m pip install -r requirements.txt
 - p: pause/resume (stops captures and freezes the debug preview)
 - q: quit
 
-### Memory use during long sessions
+### memory use during long sessions
 
 If `HD-Player.exe` keeps growing, try **window capture**. The default stays `--capture adb`.
 

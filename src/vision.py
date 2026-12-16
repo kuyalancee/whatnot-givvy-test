@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import logging
 import re
+import threading
 from collections import deque
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -16,6 +17,7 @@ import cv2
 import numpy as np
 
 logger = logging.getLogger(__name__)
+_ocr_init_lock = threading.Lock()
 
 
 class PillState(str, Enum):
@@ -169,6 +171,7 @@ class VisionDetector:
         self.check_threshold = float(vision_cfg.get("check_sobel_threshold", 0.60))
         self.poll_threshold = float(vision_cfg.get("poll_sobel_threshold", 0.65))
         self.glyph_scales = [float(s) for s in vision_cfg.get("glyph_scales", [1.0, 1.65])]
+        self.ocr_threads = max(0, int(vision_cfg.get("ocr_threads", 0)))
         self.rois = vision_cfg["rois"]
 
         self.debouncer = FrameDebouncer(int(vision_cfg.get("confirm_frames", 2)))
@@ -270,22 +273,30 @@ class VisionDetector:
 
     @property
     def ocr(self):
-        if self._ocr_engine is None:
+        if self._ocr_engine is not None:
+            return self._ocr_engine
+        with _ocr_init_lock:
+            if self._ocr_engine is not None:
+                return self._ocr_engine
             import onnxruntime as ort
-            from rapidocr_onnxruntime import RapidOCR
+            from rapidocr_onnxruntime import RapidOCR, utils
 
-            # Cap longest side (prevents 736x3424 ConvTranspose spikes) and limit ORT threads/RAM
-            orig_session = ort.InferenceSession
+            # RapidOCR imports InferenceSession by name. Scope the override to its own
+            # binding (utils in 1.2.3, utils.infer_engine in later releases).
+            backend = getattr(utils, "infer_engine", utils)
+            orig_session = backend.InferenceSession
 
-            def _lean_session(path, sess_options=None, providers=None, **kwargs):
+            def _lean_session(path_or_bytes, sess_options=None, *args, **kwargs):
                 opts = sess_options or ort.SessionOptions()
-                opts.intra_op_num_threads = 2
+                opts.intra_op_num_threads = self.ocr_threads
                 opts.inter_op_num_threads = 1
+                opts.enable_cpu_mem_arena = False
                 opts.enable_mem_pattern = False
-                return orig_session(path, sess_options=opts, providers=providers, **kwargs)
+                return orig_session(path_or_bytes, opts, *args, **kwargs)
 
-            ort.InferenceSession = _lean_session
+            backend.InferenceSession = _lean_session
             try:
+                # Cap longest side to prevent 736x3424 ConvTranspose spikes.
                 self._ocr_engine = RapidOCR(
                     det_model_path=None,
                     det_limit_type="max",
@@ -293,7 +304,7 @@ class VisionDetector:
                     use_angle_cls=False,
                 )
             finally:
-                ort.InferenceSession = orig_session
+                backend.InferenceSession = orig_session
         return self._ocr_engine
 
     def _run_ocr(self, bgr: np.ndarray) -> List[Tuple[List[List[float]], str, float]]:
@@ -486,7 +497,10 @@ class VisionDetector:
 
             norm = clean.lower()
             if self._is_fallback_enter_cta(clean):
-                full_box, center = self._ocr_boxes_bounds([box], x1, y1, scale=2.0)
+                # Preprocessing caps the longest side. Undo the actual resize on each axis.
+                full_box, center = self._ocr_boxes_bounds(
+                    [box], x1, y1, scale_x=ocr_input.shape[1] / roi_w, scale_y=ocr_input.shape[0] / roi_h
+                )
                 return ModalDetection(
                     action=ModalAction.ENTER_BUTTON,
                     button_center=center,
@@ -524,14 +538,13 @@ class VisionDetector:
         h, w = frame.shape[:2]
         roi_norm = self.rois.get("another_time_prompt", [0.03, 0.84, 0.45, 0.12])
         x1, y1, x2, y2 = roi_to_pixels(roi_norm, w, h)
-        ocr_scale = 1.0
-        hits = self._run_ocr(preprocess_for_ocr(frame[y1:y2, x1:x2], scale=ocr_scale))
+        hits = self._run_ocr(preprocess_for_ocr(frame[y1:y2, x1:x2], scale=1.0))
         clean_hits = [(box, txt.strip()) for box, txt, _score in hits if txt.strip()]
         texts = [clean for _, clean in clean_hits]
 
         for box, clean in clean_hits:
             if self._is_another_time_text(clean):
-                full_box, center = self._ocr_boxes_bounds([box], x1, y1, scale=ocr_scale)
+                full_box, center = self._ocr_boxes_bounds([box], x1, y1)
                 return ModalDetection(
                     action=ModalAction.ANOTHER_TIME,
                     button_center=center,
@@ -543,7 +556,7 @@ class VisionDetector:
             box_a, txt_a = clean_hits[idx]
             box_b, txt_b = clean_hits[idx + 1]
             if self._is_another_time_text(f"{txt_a} {txt_b}"):
-                full_box, center = self._ocr_boxes_bounds([box_a, box_b], x1, y1, scale=ocr_scale)
+                full_box, center = self._ocr_boxes_bounds([box_a, box_b], x1, y1)
                 return ModalDetection(
                     action=ModalAction.ANOTHER_TIME,
                     button_center=center,
@@ -791,11 +804,12 @@ class VisionDetector:
         boxes: List,
         origin_x: int,
         origin_y: int,
-        scale: float,
+        scale_x: float = 1.0,
+        scale_y: float = 1.0,
     ) -> Tuple[Tuple[int, int, int, int], Tuple[int, int]]:
         """Convert one or more OCR polygon boxes to (bounding_box, center) in frame pixels."""
-        xs = [p[0] / scale for box in boxes for p in box]
-        ys = [p[1] / scale for box in boxes for p in box]
+        xs = [p[0] / scale_x for box in boxes for p in box]
+        ys = [p[1] / scale_y for box in boxes for p in box]
         bx1, bx2 = int(origin_x + min(xs)), int(origin_x + max(xs))
         by1, by2 = int(origin_y + min(ys)), int(origin_y + max(ys))
         return (bx1, by1, bx2, by2), ((bx1 + bx2) // 2, (by1 + by2) // 2)

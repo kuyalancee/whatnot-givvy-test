@@ -2,6 +2,7 @@
 # Copy this file to config.yaml and customize locally (config.yaml is gitignored).
 
 bluestacks:
+  # For --capture window, use the exact title of the instance at adb_serial.
   window_title: "WHATNOT GIVVY FARM"
   adb_path: "C:\\Program Files\\BlueStacks_nxt\\HD-Adb.exe"
   adb_serial: "127.0.0.1:5555"
@@ -22,8 +23,7 @@ behavior:
   stale_frame_timeout_sec: 20.0
   # Polling cadence & screencap pacing in seconds
   poll_interval_sec: 0.25
-  # Slower capture pacing while paused or waiting on an entered giveaway. Every screencap
-  # leaks ~2 MB inside BlueStacks HD-Player until it restarts, so fewer captures = longer runs.
+  # Slower capture pacing while waiting on an entered giveaway. Pause stops capture.
   idle_poll_interval_sec: 1.0
   # In HOP mode, after at least N hops down, randomly choose UP vs DOWN on each hop
   min_down_hops_before_random: 2
@@ -36,6 +36,8 @@ behavior:
   post_swipe_settle_sec: 0.9
 
 vision:
+  # ONNX Runtime worker threads per model. 0 = automatic. Try 2 for lower peak memory at a speed cost.
+  ocr_threads: 0
   # Templates directory (native 1:1 templates in refs/native/ take priority if present)
   refs_dir: "refs"
   native_refs_dir: "refs/native"

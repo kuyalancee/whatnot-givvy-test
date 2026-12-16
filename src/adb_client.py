@@ -10,7 +10,7 @@ import struct
 import subprocess
 import threading
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -39,6 +39,7 @@ class AdbClient:
         serial: str = "127.0.0.1:5555",
         timeout_sec: float = 10.0,
         swipe_touchscreen: bool = False,
+        frame_source: Optional[Callable[[ScreenSize], np.ndarray]] = None,
     ) -> None:
         self.adb_path = adb_path
         self.serial = serial
@@ -48,6 +49,7 @@ class AdbClient:
         self._raw_supported: Optional[bool] = None
         self._socket_ok: bool = True
         self._capture_lock = threading.Lock()
+        self._frame_source = frame_source
 
     def _run(self, *args: str, binary: bool = False) -> subprocess.CompletedProcess:
         cmd = [self.adb_path, "-s", self.serial, *args]
@@ -119,8 +121,10 @@ class AdbClient:
         return self._screen_size
 
     def screencap(self) -> np.ndarray:
-        """Capture the Android framebuffer directly into a BGR OpenCV array."""
+        """Return a BGR frame in Android coordinates, including for post-swipe checks."""
         with self._capture_lock:
+            if self._frame_source is not None:
+                return self._frame_source(self.get_screen_size())
             if self._raw_supported is not False:
                 raw_frame = self._try_raw_screencap()
                 if raw_frame is not None:

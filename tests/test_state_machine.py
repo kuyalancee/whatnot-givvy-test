@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import weakref
 from pathlib import Path
 from typing import List, Optional, Tuple
+from unittest.mock import Mock
 
 import cv2
 import numpy as np
@@ -153,6 +155,55 @@ def config() -> dict:
     return yaml.safe_load((ROOT / "config.yaml.example").read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize("on_homepage", [True, False])
+def test_hop_releases_previous_stream_image(config: dict, on_homepage: bool) -> None:
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    if on_homepage:
+        vis.homepage_point = (120, 250)
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=clock.advance)
+    bot.state = BotState.HOPPING
+    frame = ctrl.screencap()
+    ref = weakref.ref(frame)
+    bot.step(frame)
+    del frame
+    assert ref() is None
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_pause_stops_captures_and_keeps_hotkeys_responsive(config: dict, monkeypatch, debug: bool) -> None:
+    import main
+
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=clock.advance)
+    grabber = Mock()
+    grabber.get_frame.side_effect = [(ctrl.screencap(), i) for i in (1, 2)]
+    overlay = Mock()
+    keys = iter(["pause", None, "toggle", "pause", "quit"])
+    argv = ["main.py", "--config", str(ROOT / "config.yaml.example")]
+    if debug:
+        argv.append("--debug")
+        overlay.poll_hotkey.side_effect = keys
+    monkeypatch.setattr("sys.argv", argv)
+    monkeypatch.setattr(main, "find_bluestacks_window", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main, "AdbClient", Mock())
+    monkeypatch.setattr(main, "VisionDetector", lambda _: vis)
+    monkeypatch.setattr(main, "GiveawayStateMachine", lambda *args, **kwargs: bot)
+    monkeypatch.setattr(main, "AsyncFrameGrabber", lambda **kwargs: grabber)
+    monkeypatch.setattr(main, "DebugOverlay", lambda **kwargs: overlay)
+    monkeypatch.setattr(main, "_poll_console_hotkey", lambda: None if debug else next(keys))
+    monkeypatch.setattr(main.time, "sleep", clock.advance)
+    assert main.main() == 0
+    assert bot.mode == RunMode.STAY
+    assert grabber.get_frame.call_count == 2
+    if debug:
+        assert overlay.render.call_count == 3  # Two live previews and one frozen pause indicator.
+        assert overlay.render.call_args_list[1].kwargs["paused"]
+
+
 def test_no_giveaway_mode_timeouts(config: dict) -> None:
     config["behavior"]["no_giveaway_timeout_hop_sec"] = 10.0
     config["behavior"]["no_giveaway_timeout_stay_sec"] = 20.0
@@ -218,6 +269,128 @@ def test_gift_enter_checkmark_wait_and_330s_stall(config: dict) -> None:
     bot.step()
     assert bot.state == BotState.HOPPING
     assert bot.stats.stalls_recovered == 1
+
+
+def _enter_then_see_new_gift(config, *, verify, mode=RunMode.HOP, host="card_corner"):
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=mode, clock=clock, sleeper=clock.advance)
+    vis.streamer_handle = host
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    vis.raw_pill = PillState.NONE
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    bot.step()
+    assert bot.state == BotState.ENTERED_WAITING
+    assert bot.stats.giveaways_entered == 1
+
+    vis.modal_action = ModalAction.NONE
+    vis.streamer_handle = "card_corner"
+    vis.raw_pill = PillState.CHECKMARK
+    clock.advance(4.0)
+    bot.step()
+    bot.step()
+    if verify:
+        # During a manual swipe, the pill may vanish before the next stream loads.
+        vis.raw_pill = PillState.NONE
+        bot.step()
+        bot.step()
+        assert bot.state == BotState.VERIFYING_OUTCOME
+    vis.raw_pill = PillState.GIFT
+    return bot, ctrl, vis
+
+
+@pytest.mark.parametrize("verify", [False, True])
+@pytest.mark.parametrize("blocked_hosts", [[], ["other_host"]])
+def test_manual_swipe_after_entry_scans_and_enters_new_stream(config, verify, blocked_hosts) -> None:
+    config["behavior"]["blocked_hosts"] = blocked_hosts
+    bot, ctrl, vis = _enter_then_see_new_gift(config, verify=verify)
+    assert vis.ocr_calls.count("handle") == 1
+    vis.streamer_handle = "comic_shop"
+    vis.ocr_calls.clear()
+    bot.step()
+    assert "handle" not in vis.ocr_calls  # First gift frame is still unconfirmed.
+    bot.step()
+    assert bot.state == BotState.SCANNING
+    assert bot.stats.streams_visited == 2
+    assert bot.stats.giveaways_entered == 1
+    assert bot._enter_attempts_on_stream == 0
+
+    bot.step()
+    assert bot.state == BotState.SCANNING  # Confirm again on the new host.
+    bot.step()
+    assert bot.state == BotState.ENTERING
+    vis.raw_pill = PillState.NONE
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    bot.step()
+    assert bot.state == BotState.ENTERED_WAITING
+    assert bot.stats.giveaways_entered == 2
+    assert ctrl.taps == [(480, 140), (260, 200)] * 2
+    assert not ctrl.swipes and ctrl.backs == 0
+    assert vis.ocr_calls.count("handle") == 1
+
+
+@pytest.mark.parametrize("verify", [False, True])
+@pytest.mark.parametrize("mode", [RunMode.HOP, RunMode.STAY])
+def test_same_host_cycle_reset_preserves_mode(config, verify, mode) -> None:
+    bot, ctrl, vis = _enter_then_see_new_gift(config, verify=verify, mode=mode)
+    vis.streamer_handle = "card_corner_"  # Minor OCR variation on the same host.
+    vis.header_diff = 40.0  # Video motion alone is not evidence of a manual swipe.
+    bot.step()
+    bot.step()
+    assert bot.state == (BotState.HOPPING if mode == RunMode.HOP else BotState.SCANNING)
+    assert bot.stats.streams_visited == 1
+    assert len(ctrl.taps) == 2
+
+
+def test_manual_swipe_rechecks_blocklist_when_starting_already_entered(config) -> None:
+    config["behavior"]["blocked_hosts"] = ["blocked_host"]
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=clock.advance)
+    vis.streamer_handle = "card_corner"
+    vis.raw_pill = PillState.CHECKMARK
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERED_WAITING
+    clock.advance(4.0)
+    vis.streamer_handle = "blocked_host"
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.SCANNING
+    assert not ctrl.swipes
+    vis.detect_streamer_handle = Mock(side_effect=["blocked_host", "third_store"])
+    bot.step()
+    assert bot.stats.blocked_hosts_skipped == 1
+    assert len(ctrl.swipes) == 1
+    assert not ctrl.taps
+
+
+@pytest.mark.parametrize("retry_handle", ["comic_shop", None])
+def test_cycle_reset_retries_unreadable_destination_once(config, retry_handle) -> None:
+    bot, ctrl, vis = _enter_then_see_new_gift(config, verify=True)
+    vis.streamer_handle = None
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.VERIFYING_OUTCOME
+    vis.streamer_handle = retry_handle
+    bot.step()
+    assert bot.state == (BotState.SCANNING if retry_handle else BotState.HOPPING)
+    assert not ctrl.swipes
+
+
+def test_unreadable_modal_handle_can_be_recovered_from_checkmark(config) -> None:
+    bot, ctrl, vis = _enter_then_see_new_gift(config, verify=False, host=None)
+    vis.streamer_handle = "comic_shop"
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.SCANNING
+    assert bot.stats.streams_visited == 2
+    assert not ctrl.swipes
 
 
 def test_selecting_winner_grace_window_stay_vs_hop(config: dict) -> None:

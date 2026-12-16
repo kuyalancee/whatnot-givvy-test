@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from main import AsyncFrameGrabber, capture_interval_for, is_out_of_memory, recover_if_external_app
-from src.adb_client import AdbClient
+from src.adb_client import AdbClient, AdbError, ScreenSize
 from src.state_machine import BotState
 
 
@@ -38,6 +38,62 @@ def test_adb_client_screencap_is_serialized(monkeypatch) -> None:
         t.join()
 
     assert max_active == 1
+
+
+def test_window_source_replaces_all_adb_captures(monkeypatch) -> None:
+    size = ScreenSize(540, 960)
+    results = iter([np.zeros((size.height, size.width, 3), dtype=np.uint8), None])
+
+    def capture(viewport):
+        assert viewport == size
+        frame = next(results)
+        if frame is None:
+            raise RuntimeError("window unavailable")
+        return frame
+
+    adb = AdbClient("dummy.exe", frame_source=capture)
+    adb._screen_size = size
+    monkeypatch.setattr(adb, "_try_raw_screencap", lambda: pytest.fail("unexpected raw ADB capture"))
+    monkeypatch.setattr(adb, "_png_screencap", lambda: pytest.fail("unexpected PNG capture"))
+    assert adb.screencap().shape == (960, 540, 3)
+    with pytest.raises(RuntimeError, match="window unavailable"):
+        adb.screencap()
+
+
+def test_capture_failure_after_good_frame_propagates_without_retry(monkeypatch) -> None:
+    adb = AdbClient("dummy.exe")
+    calls = 0
+
+    def capture():
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise MemoryError("capture allocation failed")
+        return np.zeros((16, 16, 3), dtype=np.uint8)
+
+    monkeypatch.setattr(adb, "screencap", capture)
+    grabber = AsyncFrameGrabber(adb_client=adb, min_interval_sec=0)
+    grabber.start()
+    try:
+        _, seq = grabber.get_frame(0, 0)
+        with pytest.raises(MemoryError, match="capture allocation failed"):
+            grabber.get_frame(seq, 0, timeout_sec=0.2)
+        assert calls == 2
+    finally:
+        grabber.stop()
+
+
+@pytest.mark.parametrize("last_seq,min_started_at", [(1, 0.0), (0, float("inf"))])
+def test_capture_timeout_never_returns_an_old_frame(last_seq, min_started_at) -> None:
+    grabber = AsyncFrameGrabber(adb_client=CountingAdb(), min_interval_sec=10)
+    grabber.start()
+    try:
+        _, seq = grabber.get_frame(0, 0)
+        assert seq == 1
+        with pytest.raises(AdbError, match="Timed out"):
+            grabber.get_frame(last_seq, min_started_at, timeout_sec=0.01)
+    finally:
+        grabber.stop()
 
 
 class CountingAdb:
@@ -76,8 +132,7 @@ def test_async_frame_grabber_paces_captures() -> None:
 
 
 def test_async_frame_grabber_captures_only_on_demand() -> None:
-    """Every screencap leaks ~2 MB inside BlueStacks HD-Player, so frames nobody consumes
-    (e.g. while the main loop is busy with OCR) must never be captured."""
+    """Avoid unnecessary BlueStacks captures while the main loop is busy with OCR."""
     adb = CountingAdb()
     grabber = AsyncFrameGrabber(adb_client=adb, min_interval_sec=0.0)  # type: ignore[arg-type]
     grabber.start()

@@ -34,13 +34,22 @@ python -m pip install -r requirements.txt
 
 ### controls:
 - m: toggle hop/stay
-- p: pause/resume
+- p: pause/resume (stops captures and freezes the debug preview)
 - q: quit
 
-can config params on config.yaml
+### memory use during long sessions
+
+If `HD-Player.exe` keeps growing, try **window capture**. The default stays `--capture adb`.
+
+Set `bluestacks.window_title` in `config.yaml` to the full, unique title of the instance
+
+```powershell
+python main.py --capture window --dry-run --debug
+```
+
+If your renderer doesn't support it, use `--capture adb`. 
 
 ### possible problems?
 - giveaway text in the stream itself messes up OCR?
 - fast "sudden death" wheels dont give OCR + delay enough time to enter the giveaway -> find a way to optimize (?)
-- mem leaks slowly as OCR engine is left running for a long time, same with Bluestacks instance itself
 - more tbd

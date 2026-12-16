@@ -34,8 +34,8 @@ class DebugOverlay:
         self._last_render_at = time.monotonic()
         self._fps_ema = 0.0
 
-    def render(self, frame, snap: StepSnapshot, rois: dict, paused: bool = False) -> Optional[str]:
-        """Downscale first, draw diagnostic overlays, and return hotkey command."""
+    def render(self, frame, snap: StepSnapshot, rois: dict, paused: bool = False) -> None:
+        """Downscale first and draw diagnostic overlays."""
         now = time.monotonic()
         dt = max(1e-4, now - self._last_render_at)
         self._last_render_at = now
@@ -141,11 +141,14 @@ class DebugOverlay:
             target_y = max(20, self._bs_window.window_top)
             cv2.moveWindow(self.WINDOW_NAME, target_x, target_y)
 
-        if self.save_debug_frames and self._frame_idx % 5 == 0:
+        if self.save_debug_frames and not paused and self._frame_idx % 5 == 0:
             out_path = self.debug_frames_dir / f"frame_{self._frame_idx:06d}.png"
             cv2.imwrite(str(out_path), vis)
         self._frame_idx += 1
 
+    @staticmethod
+    def poll_hotkey() -> Optional[str]:
+        """Pump window events even while the preview is frozen."""
         key = cv2.waitKey(1) & 0xFF
         if key in (ord("m"), ord("M")):
             return "toggle"

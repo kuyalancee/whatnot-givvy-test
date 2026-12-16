@@ -114,8 +114,9 @@ class GiveawayStateMachine:
         self._last_handle_check_at: float = 0.0
         self._known_stream_handle: Optional[str] = None
         self._stream_handle_checked: bool = False
+        self._retry_entry_handle = False
+        self._retry_gift_handle = False
         self.last_input_at: float = 0.0
-        self._stream_header_before_hop: Optional[np.ndarray] = None
         self._last_modal_detect: Optional[ModalDetection] = None
         self._last_banner_detect: Optional[BannerDetection] = None
         self._enter_attempts_on_stream: int = 0
@@ -159,8 +160,6 @@ class GiveawayStateMachine:
             self._last_homepage_check_at = 0.0
             self._last_modal_check_at = 0.0
             self._last_prompt_check_at = 0.0
-            if prev_state == BotState.HOPPING:
-                self._reset_stream_handle_state()
         elif new_state == BotState.ENTERED_WAITING:
             self._last_prompt_check_at = 0.0
             if prev_state != BotState.ENTERED_WAITING:
@@ -235,7 +234,7 @@ class GiveawayStateMachine:
             return
 
         if pill.confirmed_state == PillState.CHECKMARK:
-            self._transition(BotState.ENTERED_WAITING, "Checkmark already active -> waiting")
+            self._begin_giveaway_wait(frame, "Checkmark already active -> waiting")
             return
 
         if pill.confirmed_state == PillState.GIFT and pill.gift_center is not None:
@@ -310,11 +309,7 @@ class GiveawayStateMachine:
                     return True
                 tapped = self.controller.tap(fx, fy, jitter_px=int(self.hum.get("tap_jitter_px", 5)))
                 self._settle_after_input(float(self.beh.get("post_swipe_settle_sec", 0.9)))
-                self.stats.streams_visited += 1
-                self._last_frame = None
-                self._last_motion_at = self.clock()
-                self._transition(BotState.SCANNING, f"Homepage detected -> tapped first stream at {tapped}")
-                self._reset_stream_handle_state()
+                self._start_new_stream(f"Homepage detected -> tapped first stream at {tapped}")
                 return True
 
         # Fast white-capsule-only check if pill isn't visible (~1ms when no modal is open)
@@ -330,8 +325,19 @@ class GiveawayStateMachine:
                 return True
         return False
 
+    def _start_new_stream(self, reason: str, cached_handle: Optional[str] = None) -> None:
+        """Start fresh after a stream change, whether the user or the bot swiped."""
+        self.stats.streams_visited += 1
+        self._last_frame = None
+        self._last_motion_at = self.clock()
+        self._enter_attempts_on_stream = 0
+        self._prompt_dismiss_attempts = 0
+        self._last_prompt_dismiss_at = 0.0
+        self._reset_stream_handle_state(cached_handle)
+        self._transition(BotState.SCANNING, reason)
+
     def _reset_stream_handle_state(self, cached_handle: Optional[str] = None) -> None:
-        """Reset per-stream handle cache when entering a new stream."""
+        """Allow the blocklist check to reuse an already recognized host."""
         self._known_stream_handle = cached_handle
         self._stream_handle_checked = False
         self._last_handle_check_at = 0.0
@@ -367,18 +373,14 @@ class GiveawayStateMachine:
         if not self.blocked_hosts or self._stream_handle_checked:
             return False
 
-        if self._known_stream_handle is not None:
-            handle: Optional[str] = self._known_stream_handle
-            self._known_stream_handle = None
-            self._stream_handle_checked = True
-        else:
+        if self._known_stream_handle is None:
             if now - self._last_handle_check_at < 3.0:
                 return False
             self._last_handle_check_at = now
-            handle = self.vision.detect_streamer_handle(frame)
-            if handle is not None:
-                self._stream_handle_checked = True
+            self._known_stream_handle = self.vision.detect_streamer_handle(frame)
 
+        handle = self._known_stream_handle
+        self._stream_handle_checked = handle is not None
         if VisionDetector.is_host_blocked(handle, self.blocked_hosts):
             self.stats.blocked_hosts_skipped += 1
             self._pending_hop_dead = True
@@ -470,7 +472,7 @@ class GiveawayStateMachine:
         # If checkmark already appeared (e.g. instant transition), treat as entered
         if pill.confirmed_state == PillState.CHECKMARK:
             self.stats.giveaways_entered += 1
-            self._transition(BotState.ENTERED_WAITING, "Checkmark confirmed")
+            self._begin_giveaway_wait(frame, "Checkmark confirmed")
             return
 
         modal = self.vision.detect_enter_modal(frame)
@@ -486,7 +488,7 @@ class GiveawayStateMachine:
             self._settle_after_input(float(self.beh.get("post_enter_wait_sec", 1.0)))
             self.stats.giveaways_entered += 1
             title_note = f" ({modal.title_guess})" if modal.title_guess else ""
-            self._transition(BotState.ENTERED_WAITING, f"Entered giveaway{title_note} at {tapped}")
+            self._begin_giveaway_wait(frame, f"Entered giveaway{title_note} at {tapped}")
             return
 
         if modal.action in (ModalAction.BUYER_ONLY, ModalAction.REGION_RESTRICTED):
@@ -506,6 +508,32 @@ class GiveawayStateMachine:
             else:
                 self._transition(BotState.SCANNING, "Modal button not found -> rescanning")
 
+    def _begin_giveaway_wait(self, frame: np.ndarray, reason: str) -> None:
+        """Remember the original host without delaying the gift or Enter tap."""
+        if self._known_stream_handle is None:
+            self._known_stream_handle = self.vision.detect_streamer_handle(frame)
+        self._retry_entry_handle = self._known_stream_handle is None
+        self._retry_gift_handle = False
+        self._transition(BotState.ENTERED_WAITING, reason)
+
+    def _handle_gift_reset(self, frame: np.ndarray) -> None:
+        """A new gift may belong to a stream the user already swiped to."""
+        previous = self._known_stream_handle
+        if previous is not None:
+            current = self.vision.detect_streamer_handle(frame)
+            if current is None and not self._retry_gift_handle:
+                # The header may still be moving. Give it one more fresh frame.
+                self._retry_gift_handle = True
+                return
+            if VisionDetector.handles_match(previous, current) is False:
+                self._start_new_stream(f"Stream changed @{previous} -> @{current}, rescanning", current)
+                return
+
+        if self.mode == RunMode.HOP:
+            self._transition(BotState.HOPPING, "Cycle reset detected -> hopping")
+        else:
+            self._transition(BotState.SCANNING, "Next giveaway detected -> staying")
+
     def _handle_entered_waiting(
         self,
         frame: np.ndarray,
@@ -519,6 +547,11 @@ class GiveawayStateMachine:
             self.stats.stalls_recovered += 1
             self._transition(BotState.HOPPING, f"Entered wait exceeded {max_wait:.0f}s -> stalled")
             return
+
+        # A modal may have obscured the host. Retry once while the checkmark is visible.
+        if self._retry_entry_handle and pill.raw_state == PillState.CHECKMARK:
+            self._retry_entry_handle = False
+            self._known_stream_handle = self.vision.detect_streamer_handle(frame)
 
         # Periodically inspect upper banner for winner selection / stream end
         if now - self._last_banner_check_at >= 1.5:
@@ -544,12 +577,8 @@ class GiveawayStateMachine:
             return
         if pill.raw_state == PillState.NONE and pill.confirmed_state == PillState.NONE and state_elapsed >= 2.0:
             self._transition(BotState.VERIFYING_OUTCOME, "Checkmark vanished -> verifying outcome")
-        elif pill.confirmed_state == PillState.GIFT and state_elapsed >= 3.0:
-            # New unentered giveaway immediately appeared!
-            if self.mode == RunMode.HOP:
-                self._transition(BotState.HOPPING, "Previous giveaway finished -> hopping")
-            else:
-                self._transition(BotState.SCANNING, "New giveaway active -> staying")
+        elif pill.raw_state == pill.confirmed_state == PillState.GIFT and state_elapsed >= 3.0:
+            self._handle_gift_reset(frame)
 
     def _handle_verifying_outcome(
         self,
@@ -599,11 +628,8 @@ class GiveawayStateMachine:
         ):
             return
 
-        if pill.confirmed_state == PillState.GIFT:
-            if self.mode == RunMode.HOP:
-                self._transition(BotState.HOPPING, "Cycle reset detected -> hopping")
-            else:
-                self._transition(BotState.SCANNING, "Next giveaway detected -> staying")
+        if pill.raw_state == pill.confirmed_state == PillState.GIFT:
+            self._handle_gift_reset(frame)
             return
 
         if state_elapsed >= verify_window:
@@ -682,11 +708,11 @@ class GiveawayStateMachine:
             self.last_action = f"[DRY-RUN] Would swipe {direction.upper()} to next stream"
             logger.info(self.last_action)
             self._advance_ping_pong()
+            self._reset_stream_handle_state()
             self._transition(BotState.SCANNING, "Dry-run hop complete")
             return
 
         h, w = frame.shape[:2]
-        self._stream_header_before_hop = frame
         before_handle = self.vision.detect_streamer_handle(frame)
         sx, sy, ex, ey, dur = self._swipe_coords(w, h, direction)
 
@@ -707,16 +733,13 @@ class GiveawayStateMachine:
             fx, fy = first_stream
             tapped = self.controller.tap(fx, fy, jitter_px=int(self.hum.get("tap_jitter_px", 5)))
             self._settle_after_input(settle)
-            self.stats.streams_visited += 1
             self._advance_ping_pong(hit_top=True)
-            self._last_frame = None
-            self._last_motion_at = self.clock()
-            self._transition(BotState.SCANNING, f"Landed on homepage after swipe -> tapped first stream at {tapped}")
+            self._start_new_stream(f"Landed on homepage after swipe -> tapped first stream at {tapped}")
             return
 
         after_handle = self.vision.detect_streamer_handle(after_frame)
         same_handle = VisionDetector.handles_match(before_handle, after_handle)
-        header_diff = self.vision.roi_diff(self._stream_header_before_hop, after_frame, "streamer_header")
+        header_diff = self.vision.roi_diff(frame, after_frame, "streamer_header")
         min_diff = float(self.vis_cfg.get("swipe_change_threshold", 4.5))
         same_stream = same_handle if same_handle is not None else (header_diff < min_diff)
 
@@ -747,9 +770,5 @@ class GiveawayStateMachine:
                 self.controller.swipe(sx, sy, ex, retry_ey, duration_ms=retry_dur)
                 self._settle_after_input(settle)
 
-        self.stats.streams_visited += 1
         self._advance_ping_pong(hit_top=hit_top)
-        self._last_frame = None
-        self._last_motion_at = self.clock()
-        self._transition(BotState.SCANNING, f"Swiped {direction.upper()} to next stream")
-        self._reset_stream_handle_state(None if same_stream else after_handle)
+        self._start_new_stream(f"Swiped {direction.upper()} to next stream", None if same_stream else after_handle)

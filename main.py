@@ -7,6 +7,7 @@ import copy
 import logging
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from typing import Optional
 
@@ -14,9 +15,9 @@ import numpy as np
 import yaml
 
 from src.adb_client import AdbClient, AdbError
-from src.bluestacks_window import find_bluestacks_window
+from src.bluestacks_window import WindowCaptureError, capture_bluestacks, find_bluestacks_window
 from src.debug_overlay import DebugOverlay
-from src.state_machine import BotState, GiveawayStateMachine, RunMode, StepSnapshot
+from src.state_machine import BotState, GiveawayStateMachine, RunMode
 from src.vision import OcrFatalError, VisionDetector, is_out_of_memory
 
 try:
@@ -26,12 +27,10 @@ except ImportError:  # pragma: no cover - Windows only
 
 
 class AsyncFrameGrabber:
-    """Captures ADB frames on demand on a background thread with serialization and pacing.
+    """Captures frames on demand on a background thread with serialization and pacing.
 
-    Frames are captured only when `get_frame` asks for one: every `screencap` permanently leaks
-    ~2 MB of commit inside BlueStacks HD-Player, so speculative frames that the main loop never
-    reads (e.g. while it is busy with OCR) eventually exhaust system memory. `min_interval_sec`
-    is an idle gap measured from the end of the previous capture.
+    Avoid speculative screencaps while OCR is busy. Repeated ADB screenshots can increase
+    BlueStacks memory usage. The idle gap starts at the end of the previous capture.
     """
 
     def __init__(
@@ -79,13 +78,12 @@ class AsyncFrameGrabber:
             started_at = time.monotonic()
             try:
                 frame = self._adb.screencap()
-            except Exception as exc:  # pragma: no cover - runtime ADB recovery
+            except Exception as exc:
                 self._last_capture_end = time.monotonic()
                 with self._lock:
                     self._last_error = exc
                     self._request_event.clear()
                     self._new_frame_event.set()
-                self._stop_event.wait(0.5)
                 continue
             self._last_capture_end = time.monotonic()
 
@@ -94,8 +92,6 @@ class AsyncFrameGrabber:
                 self._latest_started_at = started_at
                 self._seq += 1
                 self._last_error = None
-                # Requests re-armed while this capture ran are satisfied by it; a consumer that
-                # needs something newer (e.g. input landed mid-capture) re-requests on its next poll.
                 self._request_event.clear()
                 self._new_frame_event.set()
 
@@ -104,25 +100,21 @@ class AsyncFrameGrabber:
         deadline = time.monotonic() + timeout_sec
         while not self._stop_event.is_set():
             with self._lock:
+                if self._last_error is not None:
+                    err, self._last_error = self._last_error, None
+                    raise err
                 if (
                     self._latest_frame is not None
-                    and self._seq != last_seq
+                    and self._seq > last_seq
                     and self._latest_started_at >= min_started_at
                 ):
                     return self._latest_frame, self._seq
-                err = self._last_error
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AdbError("Timed out waiting for a fresh frame.")
                 self._new_frame_event.clear()
-            self._request_event.set()
-
-            if err is not None and time.monotonic() >= deadline:
-                raise err
-            remaining = max(0.01, min(0.05, deadline - time.monotonic()))
-            self._new_frame_event.wait(timeout=remaining)
-            if time.monotonic() >= deadline:
-                with self._lock:
-                    if self._latest_frame is not None:
-                        return self._latest_frame, self._seq
-                raise AdbError("Timed out waiting for ADB frame capture.")
+                self._request_event.set()
+            self._new_frame_event.wait(remaining)
         raise AdbError("Frame grabber stopped.")
 
 
@@ -199,6 +191,10 @@ def main() -> int:
     parser.add_argument("--config", default="config.yaml", help="Path to config.yaml")
     parser.add_argument("--mode", choices=["stay", "hop"], default=None, help="Initial mode (default from config.yaml)")
     parser.add_argument("--debug", action="store_true", help="Show live OpenCV debug overlay window")
+    parser.add_argument(
+        "--capture", choices=["adb", "window"], default="adb",
+        help="Capture via ADB (default) or the BlueStacks window to avoid repeated ADB screenshots",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Detect and log without sending taps or swipes")
     parser.add_argument(
         "--pie64",
@@ -224,7 +220,15 @@ def main() -> int:
     logger = logging.getLogger("main")
 
     bs_cfg = config["bluestacks"]
-    bs_win = find_bluestacks_window(bs_cfg.get("window_title", "WHATNOT GIVVY FARM"))
+    window_title = bs_cfg.get("window_title", "WHATNOT GIVVY FARM")
+    bs_win = find_bluestacks_window(window_title, exact=args.capture == "window")
+    frame_source = None
+    if args.capture == "window":
+        if bs_win is None or bs_win.is_minimized:
+            logger.error("Window capture requires one restored BlueStacks window titled '%s'.", window_title)
+            return 1
+        frame_source = partial(capture_bluestacks, bs_win.hwnd)
+        logger.info("Using window capture for '%s' with ADB input on %s.", bs_win.title, bs_cfg["adb_serial"])
     if bs_win is not None:
         logger.info(
             "Found BlueStacks window '%s' (%dx%d at %d,%d%s)",
@@ -241,7 +245,9 @@ def main() -> int:
         logger.warning("BlueStacks window not matched by title; continuing via ADB directly.")
 
     use_touchscreen = bool(config.get("humanize", {}).get("swipe_touchscreen", False))
-    adb = AdbClient(bs_cfg["adb_path"], bs_cfg["adb_serial"], swipe_touchscreen=use_touchscreen)
+    adb = AdbClient(
+        bs_cfg["adb_path"], bs_cfg["adb_serial"], swipe_touchscreen=use_touchscreen, frame_source=frame_source
+    )
     try:
         adb.ensure_connected()
         adb.get_screen_size()
@@ -281,10 +287,15 @@ def main() -> int:
     try:
         while True:
             t0 = time.monotonic()
-            grabber.set_min_interval(capture_interval_for(bot.state, paused, config["behavior"]))
             try:
-                frame, last_seq = grabber.get_frame(last_seq=last_seq, min_started_at=bot.last_input_at)
-                if not paused:
+                if paused:
+                    time.sleep(0.05)
+                else:
+                    interval = capture_interval_for(bot.state, paused, config["behavior"])
+                    grabber.set_min_interval(interval)
+                    frame, last_seq = grabber.get_frame(
+                        last_seq=last_seq, min_started_at=bot.last_input_at, timeout_sec=interval + 2.0
+                    )
                     snap = bot.step(frame)
                     now_m = time.monotonic()
                     if now_m - last_focus_check_at >= 5.0:
@@ -299,18 +310,13 @@ def main() -> int:
                             if not args.dry_run:
                                 bot.last_input_at = time.monotonic()
                                 bot.vision.debouncer.reset()
-                else:
-                    snap = StepSnapshot(
-                        state=bot.state,
-                        mode=bot.mode,
-                        state_elapsed_sec=time.monotonic() - bot.state_entered_at,
-                        pill=vision.detect_pill(frame, use_debouncer=False),
-                        modal=None,
-                        banner=None,
-                        last_action="PAUSED",
-                        stats=bot.stats,
-                    )
+                    if overlay is not None:
+                        overlay.render(frame, snap, config["vision"]["rois"])
                 consecutive_adb_errors = 0
+            except WindowCaptureError as exc:
+                logger.error("Window capture stopped: %s", exc)
+                exit_code = 1
+                break
             except AdbError as exc:
                 consecutive_adb_errors += 1
                 backoff = min(10.0, float(consecutive_adb_errors))
@@ -326,8 +332,8 @@ def main() -> int:
             except Exception as exc:
                 if is_out_of_memory(exc):
                     logger.error(
-                        "Windows is out of memory (%s). BlueStacks HD-Player leaks memory on every screencap; "
-                        "restart BlueStacks to reclaim it, then relaunch the bot.",
+                        "Memory allocation failed (%s). Check Python and HD-Player private bytes. "
+                        "If HD-Player keeps growing, restart BlueStacks and try --capture window.",
                         exc,
                     )
                     exit_code = 1
@@ -338,9 +344,7 @@ def main() -> int:
                     break
                 raise
 
-            cmd = None
-            if overlay is not None:
-                cmd = overlay.render(frame, snap, config["vision"]["rois"], paused=paused)
+            cmd = overlay.poll_hotkey() if overlay is not None else None
             if cmd is None:
                 cmd = _poll_console_hotkey()
 
@@ -349,13 +353,17 @@ def main() -> int:
                 print(f"\n>>> Runtime mode switched to: {new_mode.value.upper()} <<<")
             elif cmd == "pause":
                 paused = not paused
+                if paused and overlay is not None:
+                    overlay.render(frame, snap, config["vision"]["rois"], paused=True)
+                if not paused:
+                    vision.debouncer.reset()
                 logger.info("Bot %s", "PAUSED" if paused else "RESUMED")
             elif cmd == "quit":
                 logger.info("Quit hotkey pressed.")
                 break
 
             # In --debug mode, let the background capture thread pace frames without extra forced sleep
-            if overlay is None:
+            if overlay is None and not paused:
                 elapsed = time.monotonic() - t0
                 sleep_for = poll_interval - elapsed
                 if sleep_for > 0:

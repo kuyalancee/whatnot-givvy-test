@@ -75,6 +75,7 @@ class StubVision:
         self.streamer_handle = None
         self.video_diff = 10.0
         self.header_diff = 10.0
+        self.banner_diff = 0.0
         self.ocr_calls: List[str] = []
         # Simulated OCR latency: OCR-backed detectors advance this clock when set
         self.ocr_clock: Optional[FakeClock] = None
@@ -147,6 +148,8 @@ class StubVision:
         return self.poll_close_center
 
     def roi_diff(self, frame_a: np.ndarray, frame_b: np.ndarray, roi_name: str) -> float:
+        if roi_name == "banner":
+            return self.banner_diff
         return self.header_diff if roi_name == "streamer_header" else self.video_diff
 
 
@@ -534,6 +537,7 @@ def test_verifying_outcome_does_not_bounce_back_on_stale_checkmark_debouncer(con
     assert bot.state == BotState.VERIFYING_OUTCOME
 
     # Winner announced -> must hop cleanly
+    vis.banner_diff = 20.0
     vis.banner_status = BannerStatus.GIVEAWAY_WINNER
     bot.step()
     assert bot.state == BotState.HOPPING
@@ -808,6 +812,39 @@ def test_scanning_clicks_another_time_immediately_to_continue(config: dict) -> N
     assert ctrl.taps == [(140, 845), (480, 140)]
 
 
+def test_entering_throttles_prompt_ocr_but_still_checks_every_button(config):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=clock.advance)
+    bot.step()  # Prompt OCR in SCANNING must not delay the first ENTERING check.
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    vis.raw_pill = PillState.NONE
+    vis.ocr_calls.clear()
+    for _ in range(6):
+        bot.step()
+        clock.advance(0.25)
+    assert vis.ocr_calls.count("another_time") == 1
+    assert vis.ocr_calls.count("modal") == 6
+    vis.another_time_center = (140, 845)
+    bot.step()
+    assert ctrl.taps[-1] == vis.another_time_center
+    assert bot.state == BotState.SCANNING
+
+
+def test_entering_spaces_full_modal_reads_and_checks_at_timeout(config):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=clock.advance)
+    bot._transition(BotState.ENTERING, "Tapped pill")
+    vis.detect_enter_modal = Mock(wraps=vis.detect_enter_modal)
+    for elapsed in (0, 1.5, 1.75, 2.25, 3.25, 3.5, 4.5):
+        clock.advance(bot.state_entered_at + elapsed - clock())
+        bot.step()
+    full_reads = [call.kwargs["allow_full_roi_fallback"] for call in vis.detect_enter_modal.call_args_list]
+    assert full_reads == [False, True, False, False, True, False, True]
+    assert bot.state == BotState.SCANNING
+
+
 def test_entering_and_waiting_dismiss_another_time_prompt(config: dict) -> None:
     clock = FakeClock()
     ctrl = FakeController()
@@ -1006,6 +1043,109 @@ def test_entering_timeout_tap_avoids_chat_zone(config: dict) -> None:
     # while staying right of chat/heart (<=421px) and left of toolbar (>=455px).
     assert int(540 * 0.79) <= tx <= int(540 * 0.84)
     assert int(960 * 0.55) <= ty <= int(960 * 0.62)
+
+
+@pytest.mark.parametrize("mode", [RunMode.HOP, RunMode.STAY])
+@pytest.mark.parametrize("next_pill", [PillState.GIFT, PillState.NONE])
+def test_single_winner_frame_before_checkmark_completes_cycle(config, mode, next_pill):
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config, mode=mode)
+    vis.banner_status = BannerStatus.GIVEAWAY_WINNER
+    clock.advance(2.1)
+    bot.step()
+    assert bot.state == BotState.VERIFYING_OUTCOME
+    vis.banner_status = BannerStatus.NONE
+    vis.raw_pill = next_pill
+    if next_pill == PillState.GIFT:
+        bot.step()  # Wait for the second frame before acting on a possible manual swipe.
+        assert bot.state == BotState.VERIFYING_OUTCOME
+    clock.advance(4.1)
+    bot.step()
+    assert bot.state == (BotState.HOPPING if mode == RunMode.HOP else BotState.SCANNING)
+    assert bot.stats.giveaways_entered == 1
+    assert len(ctrl.taps) == 2
+
+
+def test_single_winner_frame_preserves_manually_selected_stream(config):
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config)
+    vis.banner_status = BannerStatus.GIVEAWAY_WINNER
+    clock.advance(2.1)
+    bot.step()
+    vis.banner_status = BannerStatus.NONE
+    vis.streamer_handle = "different_store"
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.SCANNING
+    assert bot.stats.streams_visited == 2
+    assert bot.stats.giveaways_entered == 1
+    assert not ctrl.swipes
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_stream_end_keeps_only_settled_entries(config, confirmed):
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config)
+    if confirmed:
+        vis.raw_pill = PillState.CHECKMARK
+        bot.step()
+        bot.step()
+    vis.banner_status = BannerStatus.STREAM_ENDED
+    clock.advance(6.0)
+    bot.step()
+    assert bot.state == BotState.HOPPING
+    assert bot.stats.giveaways_entered == int(confirmed)
+
+
+def test_verification_reuses_unchanged_banner_until_change_or_refresh(config):
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config)
+    clock.advance(2.1)
+    bot.step()
+    assert bot.state == BotState.VERIFYING_OUTCOME
+    vis.ocr_calls.clear()
+    for _ in range(8):
+        bot.step()
+        clock.advance(0.25)
+    assert vis.ocr_calls.count("banner") == 2
+    assert bot.state == BotState.VERIFYING_OUTCOME
+    bot.step()
+    vis.banner_status = BannerStatus.GIVEAWAY_WINNER
+    vis.banner_diff = 12.0
+    clock.advance(0.25)
+    bot.step()
+    assert bot.state == BotState.HOPPING
+    assert vis.ocr_calls.count("banner") == 4
+
+
+def test_verification_forces_fresh_banner_on_deadline(config):
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config)
+    clock.advance(2.1)
+    bot.step()
+    clock.advance(19.75)
+    bot.step()
+    vis.ocr_calls.clear()
+    vis.banner_status = BannerStatus.STREAM_ENDED
+    clock.advance(0.25)
+    bot.step()
+    assert vis.ocr_calls == ["banner"]
+    assert bot.stats.ended_streams_skipped == 1
+    assert bot.state == BotState.HOPPING
+
+
+def test_verification_rechecks_selecting_banner_when_checkmark_returns(config):
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config)
+    vis.banner_status = BannerStatus.SELECTING_WINNER
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.VERIFYING_OUTCOME
+    vis.ocr_calls.clear()
+    vis.banner_status = BannerStatus.NONE
+    vis.raw_pill = PillState.CHECKMARK
+    bot.step()
+    assert not vis.ocr_calls
+    clock.advance(0.25)
+    bot.step()
+    assert vis.ocr_calls == ["banner"]
+    assert bot.state == BotState.ENTERED_WAITING
+    assert not ctrl.swipes
 
 
 def test_verifying_outcome_waits_20s_and_fast_confirms_returning_checkmark(config: dict) -> None:

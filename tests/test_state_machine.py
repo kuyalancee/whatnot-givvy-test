@@ -393,6 +393,71 @@ def test_unreadable_modal_handle_can_be_recovered_from_checkmark(config) -> None
     assert not ctrl.swipes
 
 
+@pytest.fixture
+def waiting_bot(config: dict):
+    config["behavior"]["checkmark_banner_interval_sec"] = 5.0
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=clock.advance)
+    bot._transition(BotState.ENTERED_WAITING, "Entered giveaway")
+    return bot, vis, clock
+
+
+def test_stable_checkmark_slows_banner_ocr_but_still_checks_for_stream_end(waiting_bot) -> None:
+    bot, vis, clock = waiting_bot
+    vis.raw_pill = PillState.CHECKMARK
+
+    # Keep the one-second pill checks. Only the banner OCR is throttled.
+    for _ in range(10):
+        bot.step()
+        clock.advance(1.0)
+    assert vis.ocr_calls.count("banner") == 2  # At 0 and 5 seconds
+    assert bot.state == BotState.ENTERED_WAITING
+    vis.banner_status = BannerStatus.STREAM_ENDED
+    bot.step()
+    assert vis.ocr_calls.count("banner") == 3
+    assert bot.state == BotState.HOPPING
+    assert bot.stats.ended_streams_skipped == 1
+
+
+@pytest.mark.parametrize("raw", [PillState.NONE, PillState.GIFT])
+def test_checkmark_loss_restores_normal_banner_interval_before_debounce(waiting_bot, raw: PillState) -> None:
+    bot, vis, clock = waiting_bot
+    vis.raw_pill = PillState.CHECKMARK
+    bot.step()
+    clock.advance(1.0)
+    bot.step()
+    clock.advance(1.0)
+    bot.step()
+    assert vis.ocr_calls.count("banner") == 1
+
+    vis.raw_pill = raw
+    vis.banner_status = BannerStatus.SELECTING_WINNER
+    clock.advance(0.25)
+    snap = bot.step()
+    assert snap.pill.confirmed_state == PillState.CHECKMARK
+    assert snap.state == BotState.VERIFYING_OUTCOME
+    assert vis.ocr_calls.count("banner") == 2
+    vis.raw_pill = PillState.NONE
+    vis.banner_status = BannerStatus.GIVEAWAY_WINNER
+    clock.advance(0.25)
+    bot.step()
+    assert bot.state == BotState.HOPPING
+    assert vis.ocr_calls.count("banner") == 3
+
+
+def test_unconfirmed_checkmark_keeps_normal_banner_interval(waiting_bot) -> None:
+    bot, vis, clock = waiting_bot
+    bot.step()
+    clock.advance(1.5)
+    vis.raw_pill = PillState.CHECKMARK
+    vis.banner_status = BannerStatus.SELECTING_WINNER
+    bot.step()
+    assert bot.state == BotState.VERIFYING_OUTCOME
+    assert vis.ocr_calls.count("banner") == 2
+
+
 def test_selecting_winner_grace_window_stay_vs_hop(config: dict) -> None:
     clock = FakeClock()
     ctrl = FakeController()

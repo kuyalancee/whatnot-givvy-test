@@ -553,8 +553,13 @@ class GiveawayStateMachine:
             self._retry_entry_handle = False
             self._known_stream_handle = self.vision.detect_streamer_handle(frame)
 
-        # Periodically inspect upper banner for winner selection / stream end
-        if now - self._last_banner_check_at >= 1.5:
+        # Slow banner OCR only while the checkmark holds. A raw change restores
+        # the normal cadence even if the debouncer still reports CHECKMARK.
+        banner_interval = 1.5
+        if pill.raw_state == pill.confirmed_state == PillState.CHECKMARK:
+            configured = float(self.beh.get("checkmark_banner_interval_sec", banner_interval))
+            banner_interval = max(banner_interval, configured)
+        if now - self._last_banner_check_at >= banner_interval:
             self._last_banner_check_at = now
             banner = self.vision.detect_banner_status(frame)
             self._last_banner_detect = banner

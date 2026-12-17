@@ -110,16 +110,20 @@ class GiveawayStateMachine:
         self._last_banner_check_at: float = 0.0
         self._last_homepage_check_at: float = 0.0
         self._last_modal_check_at: float = 0.0
+        self._next_full_modal_check_at: float = 0.0
         self._last_prompt_check_at: float = 0.0
         self._last_handle_check_at: float = 0.0
         self._known_stream_handle: Optional[str] = None
         self._stream_handle_checked: bool = False
         self._retry_entry_handle = False
-        self._retry_gift_handle = False
+        self._retry_recovery_handle = False
         self.last_input_at: float = 0.0
         self._last_modal_detect: Optional[ModalDetection] = None
         self._last_banner_detect: Optional[BannerDetection] = None
         self._enter_attempts_on_stream: int = 0
+        self._entry_confirmed: bool = True
+        self._unconfirmed_entry_counted: bool = False
+        self._unconfirmed_retries: int = 0
         self._prompt_dismiss_attempts: int = 0
         self._last_prompt_dismiss_at: float = 0.0
         self._last_poll_dismiss_at: float = 0.0
@@ -162,12 +166,15 @@ class GiveawayStateMachine:
             self._last_prompt_check_at = 0.0
         elif new_state == BotState.ENTERED_WAITING:
             self._last_prompt_check_at = 0.0
+            self._last_modal_check_at = 0.0
             if prev_state != BotState.ENTERED_WAITING:
                 self._prompt_dismiss_attempts = 0
         elif new_state == BotState.VERIFYING_OUTCOME:
             self._last_prompt_check_at = 0.0
+            self._last_modal_check_at = 0.0
         elif new_state == BotState.HOPPING:
-            self._enter_attempts_on_stream = 0
+            self._reset_entry_attempts()
+            self._entry_confirmed = False
             self._prompt_dismiss_attempts = 0
 
     def _update_motion(self, frame: np.ndarray, now: float) -> float:
@@ -204,7 +211,7 @@ class GiveawayStateMachine:
         if self.state == BotState.SCANNING:
             self._handle_scanning(frame, pill, state_elapsed, now)
         elif self.state == BotState.ENTERING:
-            self._handle_entering(frame, pill)
+            self._handle_entering(frame, pill, state_elapsed)
         elif self.state == BotState.ENTERED_WAITING:
             self._handle_entered_waiting(frame, pill, state_elapsed, now)
         elif self.state == BotState.VERIFYING_OUTCOME:
@@ -232,6 +239,10 @@ class GiveawayStateMachine:
     ) -> None:
         if self._check_blocked_host(frame, now):
             return
+        if self._unconfirmed_retries and self.blocked_hosts and not self._stream_handle_checked:
+            # Do not tap through a possible manual swipe while the header is unreadable.
+            self._check_scan_timeout(state_elapsed)
+            return
 
         if pill.confirmed_state == PillState.CHECKMARK:
             self._begin_giveaway_wait(frame, "Checkmark already active -> waiting")
@@ -258,6 +269,9 @@ class GiveawayStateMachine:
         if pill.raw_state == PillState.NONE and self._run_scanning_ocr_checks(frame, now):
             return
 
+        self._check_scan_timeout(state_elapsed)
+
+    def _check_scan_timeout(self, state_elapsed: float) -> None:
         if self.mode == RunMode.HOP:
             no_givvy_timeout = float(
                 self.beh.get("no_giveaway_timeout_hop_sec", self.beh.get("no_giveaway_timeout_sec", 10.0))
@@ -275,8 +289,8 @@ class GiveawayStateMachine:
         # Periodic banner check during scanning (immediate on frame #1 of a stream)
         banner_interval = 0.8 if self.mode == RunMode.HOP else 2.5
         if now - self._last_banner_check_at >= banner_interval:
-            self._last_banner_check_at = now
             banner = self.vision.detect_banner_status(frame)
+            self._last_banner_check_at = self.clock()
             self._last_banner_detect = banner
             if banner.status == BannerStatus.STREAM_ENDED:
                 self.stats.ended_streams_skipped += 1
@@ -293,14 +307,26 @@ class GiveawayStateMachine:
                 self._handle_hopping(frame)
                 return True
 
+        # Fast white-capsule-only check if pill isn't visible (~1ms when no modal is open)
+        if now - self._last_modal_check_at >= 1.5:
+            modal = self.vision.detect_enter_modal(frame, allow_full_roi_fallback=False)
+            self._last_modal_check_at = self.clock()
+            self._last_modal_detect = modal
+            if modal.action in (ModalAction.BUYER_ONLY, ModalAction.REGION_RESTRICTED):
+                self._skip_ineligible_stream(frame, modal.action)
+                return True
+            if modal.action == ModalAction.ENTER_BUTTON:
+                self._transition(BotState.ENTERING, "Open Enter Giveaway modal detected")
+                return True
+
         # Dismiss blocking 'Another time' prompts (e.g., Verified Buyer to bid) before homepage OCR
         if self._try_dismiss_another_time(frame, next_state=BotState.SCANNING, now=now):
             return True
 
         # Decoupled homepage recovery check (every 3.0s to avoid extra OCR calls per frame)
         if now - self._last_homepage_check_at >= 3.0:
-            self._last_homepage_check_at = now
             first_stream = self.vision.detect_homepage(frame)
+            self._last_homepage_check_at = self.clock()
             if first_stream is not None:
                 fx, fy = first_stream
                 if self.dry_run:
@@ -311,18 +337,6 @@ class GiveawayStateMachine:
                 self._settle_after_input(float(self.beh.get("post_swipe_settle_sec", 0.9)))
                 self._start_new_stream(f"Homepage detected -> tapped first stream at {tapped}")
                 return True
-
-        # Fast white-capsule-only check if pill isn't visible (~1ms when no modal is open)
-        if now - self._last_modal_check_at >= 1.5:
-            self._last_modal_check_at = now
-            modal = self.vision.detect_enter_modal(frame, allow_full_roi_fallback=False)
-            self._last_modal_detect = modal
-            if modal.action in (ModalAction.BUYER_ONLY, ModalAction.REGION_RESTRICTED):
-                self._skip_ineligible_stream(frame, modal.action)
-                return True
-            if modal.action == ModalAction.ENTER_BUTTON:
-                self._transition(BotState.ENTERING, "Open Enter Giveaway modal detected")
-                return True
         return False
 
     def _start_new_stream(self, reason: str, cached_handle: Optional[str] = None) -> None:
@@ -330,7 +344,8 @@ class GiveawayStateMachine:
         self.stats.streams_visited += 1
         self._last_frame = None
         self._last_motion_at = self.clock()
-        self._enter_attempts_on_stream = 0
+        self._reset_entry_attempts()
+        self._entry_confirmed = False
         self._prompt_dismiss_attempts = 0
         self._last_prompt_dismiss_at = 0.0
         self._reset_stream_handle_state(cached_handle)
@@ -468,14 +483,14 @@ class GiveawayStateMachine:
         self._transition(BotState.HOPPING, reason)
         self._handle_hopping(frame)
 
-    def _handle_entering(self, frame: np.ndarray, pill: PillDetection) -> None:
+    def _handle_entering(self, frame: np.ndarray, pill: PillDetection, state_elapsed: float = 0.0) -> None:
         # If checkmark already appeared (e.g. instant transition), treat as entered
         if pill.confirmed_state == PillState.CHECKMARK:
             self.stats.giveaways_entered += 1
-            self._begin_giveaway_wait(frame, "Checkmark confirmed")
+            self._begin_giveaway_wait(frame, "Checkmark confirmed", confirmed=True)
             return
 
-        modal = self.vision.detect_enter_modal(frame)
+        modal = self.vision.detect_enter_modal(frame, allow_full_roi_fallback=(state_elapsed >= 1.5))
         self._last_modal_detect = modal
 
         if modal.action == ModalAction.ENTER_BUTTON and modal.button_center is not None:
@@ -487,8 +502,9 @@ class GiveawayStateMachine:
             tapped = self.controller.tap(bx, by, jitter_px=int(self.hum.get("tap_jitter_px", 5)))
             self._settle_after_input(float(self.beh.get("post_enter_wait_sec", 1.0)))
             self.stats.giveaways_entered += 1
+            self._unconfirmed_entry_counted = True
             title_note = f" ({modal.title_guess})" if modal.title_guess else ""
-            self._begin_giveaway_wait(frame, f"Entered giveaway{title_note} at {tapped}")
+            self._begin_giveaway_wait(frame, f"Entered giveaway{title_note} at {tapped}", confirmed=False)
             return
 
         if modal.action in (ModalAction.BUYER_ONLY, ModalAction.REGION_RESTRICTED):
@@ -498,8 +514,8 @@ class GiveawayStateMachine:
         if self._try_dismiss_another_time(frame, next_state=BotState.SCANNING, interval_sec=None):
             return
 
-        # Modal timeout (~4.5s) -> tap neutral right-center video to collapse overlay without hitting chat
-        if (self.clock() - self.state_entered_at) >= 4.5:
+        # Modal timeout (~4.5s based on capture time so one slow OCR pass inspects a fresh frame first)
+        if state_elapsed >= 4.5:
             if not self.dry_run:
                 self._tap_neutral(frame, settle_sec=0.6)
             if self._enter_attempts_on_stream >= 2:
@@ -508,28 +524,100 @@ class GiveawayStateMachine:
             else:
                 self._transition(BotState.SCANNING, "Modal button not found -> rescanning")
 
-    def _begin_giveaway_wait(self, frame: np.ndarray, reason: str) -> None:
+    def _begin_giveaway_wait(self, frame: np.ndarray, reason: str, *, confirmed: bool = True) -> None:
         """Remember the original host without delaying the gift or Enter tap."""
         if self._known_stream_handle is None:
             self._known_stream_handle = self.vision.detect_streamer_handle(frame)
         self._retry_entry_handle = self._known_stream_handle is None
-        self._retry_gift_handle = False
+        self._retry_recovery_handle = False
+        self._entry_confirmed = confirmed
+        if confirmed:
+            self._reset_entry_attempts()
+        else:
+            self._next_full_modal_check_at = self.clock() + 1.5
         self._transition(BotState.ENTERED_WAITING, reason)
 
-    def _handle_gift_reset(self, frame: np.ndarray) -> None:
-        """A new gift may belong to a stream the user already swiped to."""
-        previous = self._known_stream_handle
-        if previous is not None:
-            current = self.vision.detect_streamer_handle(frame)
-            if current is None and not self._retry_gift_handle:
-                # The header may still be moving. Give it one more fresh frame.
-                self._retry_gift_handle = True
-                return
-            if VisionDetector.handles_match(previous, current) is False:
-                self._start_new_stream(f"Stream changed @{previous} -> @{current}, rescanning", current)
-                return
+    def _rollback_unconfirmed_entry(self) -> None:
+        if self._unconfirmed_entry_counted:
+            self.stats.giveaways_entered = max(0, self.stats.giveaways_entered - 1)
+            self._unconfirmed_entry_counted = False
 
-        if self.mode == RunMode.HOP:
+    def _reset_entry_attempts(self) -> None:
+        """Clear both retry limits when an attempt is settled or the stream changes."""
+        self._unconfirmed_entry_counted = False
+        self._unconfirmed_retries = 0
+        self._enter_attempts_on_stream = 0
+
+    def _confirm_entry(self) -> None:
+        self._entry_confirmed = True
+        self._reset_entry_attempts()
+
+    def _check_reemerged_enter_modal(self, frame: np.ndarray, pill: PillDetection, now: float) -> bool:
+        """Recover when an interrupted Enter modal reemerges before CHECKMARK confirmation."""
+        if self._entry_confirmed or pill.raw_state != PillState.NONE:
+            return False
+        if now - self._last_modal_check_at < 1.0:
+            return False
+        # Region restrictions can lack a white capsule. Keep the slower OCR on a
+        # separate timer so entering VERIFYING_OUTCOME cannot trigger it twice.
+        full_check = now >= self._next_full_modal_check_at
+        modal = self.vision.detect_enter_modal(frame, allow_full_roi_fallback=full_check)
+        self._last_modal_check_at = self.clock()
+        if full_check:
+            self._next_full_modal_check_at = self._last_modal_check_at + 5.0
+        self._last_modal_detect = modal
+        if modal.action == ModalAction.ENTER_BUTTON:
+            if not self._recheck_giveaway_host(frame):
+                self._retry_unconfirmed_entry(modal_open=True)
+            return True
+        if modal.action in (ModalAction.BUYER_ONLY, ModalAction.REGION_RESTRICTED):
+            self._rollback_unconfirmed_entry()
+            self._skip_ineligible_stream(frame, modal.action)
+            return True
+        return False
+
+    def _recheck_giveaway_host(self, frame: np.ndarray) -> bool:
+        """Return True when a host change, blocked host or moving header interrupts recovery."""
+        previous = self._known_stream_handle
+        if previous is None and not self.blocked_hosts:
+            return False
+        current = self.vision.detect_streamer_handle(frame)
+        if current is None:
+            if not self._retry_recovery_handle:
+                # The header may still be moving. Give it one more fresh frame.
+                self._retry_recovery_handle = True
+                return True
+            self._reset_stream_handle_state()
+            return False
+        if VisionDetector.handles_match(previous, current) is False:
+            self._start_new_stream(f"Stream changed @{previous} -> @{current}, rescanning", current)
+            return True
+
+        # Even a fuzzy match can be a different blocked handle.
+        self._known_stream_handle = current
+        self._stream_handle_checked = False
+        return self._check_blocked_host(frame, self.clock())
+
+    def _retry_unconfirmed_entry(self, *, modal_open: bool) -> None:
+        self._rollback_unconfirmed_entry()
+        if self._unconfirmed_retries >= 2:
+            self._pending_hop_dead = True
+            self._transition(BotState.HOPPING, "Repeated unconfirmed giveaway entry -> hopping")
+            return
+        self._unconfirmed_retries += 1
+        if modal_open and (not self.blocked_hosts or self._stream_handle_checked):
+            self._transition(BotState.ENTERING, "Enter Giveaway modal reemerged -> retrying entry")
+        else:
+            self._enter_attempts_on_stream = 0
+            self._transition(BotState.SCANNING, "Entry unconfirmed -> rescanning")
+
+    def _handle_gift_reset(self, frame: np.ndarray) -> None:
+        """A new gift may belong to a stream the user already swiped to, or an interrupted entry."""
+        if self._recheck_giveaway_host(frame):
+            return
+        if not self._entry_confirmed:
+            self._retry_unconfirmed_entry(modal_open=False)
+        elif self.mode == RunMode.HOP:
             self._transition(BotState.HOPPING, "Cycle reset detected -> hopping")
         else:
             self._transition(BotState.SCANNING, "Next giveaway detected -> staying")
@@ -548,6 +636,9 @@ class GiveawayStateMachine:
             self._transition(BotState.HOPPING, f"Entered wait exceeded {max_wait:.0f}s -> stalled")
             return
 
+        if pill.raw_state == pill.confirmed_state == PillState.CHECKMARK:
+            self._confirm_entry()
+
         # A modal may have obscured the host. Retry once while the checkmark is visible.
         if self._retry_entry_handle and pill.raw_state == PillState.CHECKMARK:
             self._retry_entry_handle = False
@@ -560,8 +651,8 @@ class GiveawayStateMachine:
             configured = float(self.beh.get("checkmark_banner_interval_sec", banner_interval))
             banner_interval = max(banner_interval, configured)
         if now - self._last_banner_check_at >= banner_interval:
-            self._last_banner_check_at = now
             banner = self.vision.detect_banner_status(frame)
+            self._last_banner_check_at = self.clock()
             self._last_banner_detect = banner
             if banner.status == BannerStatus.SELECTING_WINNER or (
                 banner.status == BannerStatus.GIVEAWAY_WINNER and pill.raw_state != PillState.CHECKMARK
@@ -579,6 +670,8 @@ class GiveawayStateMachine:
         if pill.raw_state == PillState.NONE and self._try_dismiss_another_time(
             frame, next_state=BotState.ENTERED_WAITING, now=now, keep_entered_at=True
         ):
+            return
+        if self._check_reemerged_enter_modal(frame, pill, now):
             return
         if pill.raw_state == PillState.NONE and pill.confirmed_state == PillState.NONE and state_elapsed >= 2.0:
             self._transition(BotState.VERIFYING_OUTCOME, "Checkmark vanished -> verifying outcome")
@@ -611,10 +704,13 @@ class GiveawayStateMachine:
 
         # Two fresh post-transition checkmarks prove the entered giveaway is still active
         if banner.status != BannerStatus.SELECTING_WINNER and pill.confirmed_state == PillState.CHECKMARK:
+            self._confirm_entry()
             self._transition(BotState.ENTERED_WAITING, "Checkmark restored -> continue waiting")
             return
 
         if banner.status == BannerStatus.GIVEAWAY_WINNER:
+            # The next gift is a new cycle even if the banner clears before the STAY delay.
+            self._confirm_entry()
             if self.mode == RunMode.HOP:
                 self._transition(BotState.HOPPING, "Winner announced -> hopping")
             else:
@@ -633,14 +729,19 @@ class GiveawayStateMachine:
         ):
             return
 
+        if banner.status == BannerStatus.NONE and self._check_reemerged_enter_modal(frame, pill, self.clock()):
+            return
+
         if pill.raw_state == pill.confirmed_state == PillState.GIFT:
             self._handle_gift_reset(frame)
             return
 
         if state_elapsed >= verify_window:
+            self._rollback_unconfirmed_entry()
             if self.mode == RunMode.HOP:
                 self._transition(BotState.HOPPING, "Outcome verified -> hopping")
             else:
+                self._reset_entry_attempts()
                 self._transition(BotState.SCANNING, "Outcome verified -> staying to scan")
 
     def _swipe_coords(self, width: int, height: int, direction: str) -> Tuple[int, int, int, int, int]:

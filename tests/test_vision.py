@@ -116,6 +116,36 @@ def test_pill_detection_across_all_refs(detector: VisionDetector, filename: str,
     )
 
 
+def _window_crop(filename: str):
+    """Restore a top-right crop to its original 540x960 Android coordinates."""
+    crop = _load_viewport(filename)
+    h, w = crop.shape[:2]
+    return cv2.copyMakeBorder(crop, 0, 960 - h, 540 - w, 0, cv2.BORDER_CONSTANT)
+
+
+def test_expeditionbreaks_checkmark_over_bright_cards(detector: VisionDetector) -> None:
+    detector.debouncer.reset()
+    frame = _window_crop("expeditionbreaks_checkmark_crop.png")
+    first = detector.detect_pill(frame)
+    assert first.raw_state == PillState.CHECKMARK
+    assert first.confirmed_state == PillState.NONE
+    assert detector.detect_pill(frame).confirmed_state == PillState.CHECKMARK
+
+
+def test_gift_over_bright_cards_and_lookalike(detector: VisionDetector) -> None:
+    detector.debouncer.reset()
+    assert detector.detect_pill(_window_crop("bright_background_no_gift_crop.png")).raw_state == PillState.NONE
+    first = detector.detect_pill(_window_crop("gift_over_bright_cards_crop.png"))
+    assert first.raw_state == PillState.GIFT
+    assert first.confirmed_state == PillState.NONE
+    second = detector.detect_pill(_window_crop("gift_over_bright_cards_21_entries_crop.png"))
+    assert second.raw_state == second.confirmed_state == PillState.GIFT
+    for detection in (first, second):
+        assert detection.gift_center is not None
+        x, y = detection.gift_center
+        assert 0.75 < x / 540 < 0.94 and 0.14 < y / 960 < 0.22
+
+
 def test_debouncer_requires_confirm_frames(detector: VisionDetector) -> None:
     detector.debouncer.reset()
     unentered = _load_viewport("unentered_whole_screen.png")

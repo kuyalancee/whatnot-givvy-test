@@ -60,6 +60,14 @@ def is_out_of_memory(exc: BaseException) -> bool:
 
 
 @dataclass(frozen=True)
+class _PillGlyphs:
+    gifts: List[np.ndarray]
+    checks: List[np.ndarray]
+    white_gifts: List[np.ndarray]
+    white_checks: List[np.ndarray]
+
+
+@dataclass(frozen=True)
 class PillDetection:
     raw_state: PillState
     confirmed_state: PillState
@@ -113,9 +121,15 @@ def roi_to_pixels(roi_norm: List[float], width: int, height: int) -> Tuple[int, 
     return x1, y1, x2, y2
 
 
-def sobel_magnitude(bgr: np.ndarray) -> np.ndarray:
-    """Compute Sobel gradient magnitude from a BGR crop to suppress translucent backgrounds."""
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+def _white_intensity(bgr: np.ndarray) -> np.ndarray:
+    """Keep gradations of white while suppressing colorful edges behind the glyph."""
+    b, g, r = cv2.split(bgr)
+    return cv2.subtract(cv2.min(cv2.min(b, g), r), 150)
+
+
+def sobel_magnitude(image: np.ndarray) -> np.ndarray:
+    """Compute Sobel gradient magnitude from a BGR or single-channel crop."""
+    gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     return cv2.magnitude(gx, gy)
@@ -195,7 +209,7 @@ class VisionDetector:
             poll_img = cv2.imread(str(poll_path))
             if poll_img is not None:
                 self._poll_glyph = poll_img
-        self._scaled_cache: Dict[int, List[Tuple[np.ndarray, np.ndarray]]] = {}
+        self._scaled_cache: Dict[int, _PillGlyphs] = {}
         self._poll_scaled_cache: Dict[int, List[np.ndarray]] = {}
 
     def _load_glyph_template(
@@ -244,20 +258,23 @@ class VisionDetector:
             resized = tmpl
         return sobel_magnitude(resized)
 
-    def _get_sobel_glyphs(self, viewport_width: int) -> List[Tuple[np.ndarray, np.ndarray]]:
+    def _get_sobel_glyphs(self, viewport_width: int) -> _PillGlyphs:
         if viewport_width in self._scaled_cache:
             return self._scaled_cache[viewport_width]
 
         scales = [1.0] if (self._gift_is_native and self._check_is_native) else self.glyph_scales
-        pairs = [
-            (
-                self._scale_sobel_glyph(self._gift_glyph, self._gift_base_w, viewport_width, mult),
-                self._scale_sobel_glyph(self._check_glyph, self._check_base_w, viewport_width, mult),
-            )
-            for mult in scales
-        ]
-        self._scaled_cache[viewport_width] = pairs
-        return pairs
+
+        def scaled(glyph: np.ndarray, base_w: int) -> List[np.ndarray]:
+            return [self._scale_sobel_glyph(glyph, base_w, viewport_width, mult) for mult in scales]
+
+        glyphs = _PillGlyphs(
+            gifts=scaled(self._gift_glyph, self._gift_base_w),
+            checks=scaled(self._check_glyph, self._check_base_w),
+            white_gifts=scaled(_white_intensity(self._gift_glyph), self._gift_base_w),
+            white_checks=scaled(_white_intensity(self._check_glyph), self._check_base_w),
+        )
+        self._scaled_cache[viewport_width] = glyphs
+        return glyphs
 
     def _get_poll_sobel_glyphs(self, viewport_width: int) -> List[np.ndarray]:
         if viewport_width in self._poll_scaled_cache:
@@ -362,11 +379,22 @@ class VisionDetector:
         x1, y1, x2, y2 = roi_to_pixels(self.rois["giveaway_pill"], w, h)
         roi = frame[y1:y2, x1:x2]
 
-        glyph_pairs = self._get_sobel_glyphs(w)
+        glyphs = self._get_sobel_glyphs(w)
         f_roi = sobel_magnitude(roi)
 
-        gift_score, gift_center = self._match_best_glyph(f_roi, [g for g, _ in glyph_pairs], x1, y1)
-        check_score, check_center = self._match_best_glyph(f_roi, [c for _, c in glyph_pairs], x1, y1)
+        gift_score, gift_center = self._match_best_glyph(f_roi, glyphs.gifts, x1, y1)
+        check_score, check_center = self._match_best_glyph(f_roi, glyphs.checks, x1, y1)
+
+        # Bright video behind the translucent pill can drown out either white glyph.
+        # Compare both on the same filtered crop only when the normal pass misses.
+        if gift_score < self.gift_threshold and check_score < self.check_threshold:
+            white_roi = sobel_magnitude(_white_intensity(roi))
+            score, center = self._match_best_glyph(white_roi, glyphs.white_gifts, x1, y1)
+            if score > gift_score:
+                gift_score, gift_center = score, center
+            score, center = self._match_best_glyph(white_roi, glyphs.white_checks, x1, y1)
+            if score > check_score:
+                check_score, check_center = score, center
 
         raw_state = PillState.NONE
         if gift_score >= self.gift_threshold and gift_score > check_score:

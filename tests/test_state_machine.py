@@ -67,6 +67,8 @@ class StubVision:
         self.debouncer = FrameDebouncer(confirm_frames)
         self.raw_pill = PillState.NONE
         self.modal_action = ModalAction.NONE
+        self.is_gift_card_modal = Mock(return_value=False)
+        self.has_gift_card_amount = Mock(return_value=False)
         self.another_time_center: Optional[Tuple[int, int]] = None
         self.poll_close_center: Optional[Tuple[int, int]] = None
         self.banner_status = BannerStatus.NONE
@@ -75,6 +77,7 @@ class StubVision:
         self.streamer_handle = None
         self.video_diff = 10.0
         self.header_diff = 10.0
+        self.banner_diff = 0.0
         self.ocr_calls: List[str] = []
         # Simulated OCR latency: OCR-backed detectors advance this clock when set
         self.ocr_clock: Optional[FakeClock] = None
@@ -147,6 +150,8 @@ class StubVision:
         return self.poll_close_center
 
     def roi_diff(self, frame_a: np.ndarray, frame_b: np.ndarray, roi_name: str) -> float:
+        if roi_name == "banner":
+            return self.banner_diff
         return self.header_diff if roi_name == "streamer_header" else self.video_diff
 
 
@@ -271,7 +276,7 @@ def test_gift_enter_checkmark_wait_and_330s_stall(config: dict) -> None:
     assert bot.stats.stalls_recovered == 1
 
 
-def _enter_then_see_new_gift(config, *, verify, mode=RunMode.HOP, host="card_corner"):
+def _tap_enter_without_checkmark(config, *, mode=RunMode.HOP, host="card_corner"):
     clock = FakeClock()
     ctrl = FakeController()
     vis = StubVision()
@@ -280,13 +285,18 @@ def _enter_then_see_new_gift(config, *, verify, mode=RunMode.HOP, host="card_cor
     vis.raw_pill = PillState.GIFT
     bot.step()
     bot.step()
+    assert bot.state == BotState.ENTERING
     vis.raw_pill = PillState.NONE
     vis.modal_action = ModalAction.ENTER_BUTTON
     bot.step()
     assert bot.state == BotState.ENTERED_WAITING
     assert bot.stats.giveaways_entered == 1
-
     vis.modal_action = ModalAction.NONE
+    return bot, ctrl, vis, clock
+
+
+def _enter_then_see_new_gift(config, *, verify, mode=RunMode.HOP, host="card_corner"):
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config, mode=mode, host=host)
     vis.streamer_handle = "card_corner"
     vis.raw_pill = PillState.CHECKMARK
     clock.advance(4.0)
@@ -393,6 +403,71 @@ def test_unreadable_modal_handle_can_be_recovered_from_checkmark(config) -> None
     assert not ctrl.swipes
 
 
+@pytest.fixture
+def waiting_bot(config: dict):
+    config["behavior"]["checkmark_banner_interval_sec"] = 5.0
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=clock.advance)
+    bot._transition(BotState.ENTERED_WAITING, "Entered giveaway")
+    return bot, vis, clock
+
+
+def test_stable_checkmark_slows_banner_ocr_but_still_checks_for_stream_end(waiting_bot) -> None:
+    bot, vis, clock = waiting_bot
+    vis.raw_pill = PillState.CHECKMARK
+
+    # Keep the one-second pill checks. Only the banner OCR is throttled.
+    for _ in range(10):
+        bot.step()
+        clock.advance(1.0)
+    assert vis.ocr_calls.count("banner") == 2  # At 0 and 5 seconds
+    assert bot.state == BotState.ENTERED_WAITING
+    vis.banner_status = BannerStatus.STREAM_ENDED
+    bot.step()
+    assert vis.ocr_calls.count("banner") == 3
+    assert bot.state == BotState.HOPPING
+    assert bot.stats.ended_streams_skipped == 1
+
+
+@pytest.mark.parametrize("raw", [PillState.NONE, PillState.GIFT])
+def test_checkmark_loss_restores_normal_banner_interval_before_debounce(waiting_bot, raw: PillState) -> None:
+    bot, vis, clock = waiting_bot
+    vis.raw_pill = PillState.CHECKMARK
+    bot.step()
+    clock.advance(1.0)
+    bot.step()
+    clock.advance(1.0)
+    bot.step()
+    assert vis.ocr_calls.count("banner") == 1
+
+    vis.raw_pill = raw
+    vis.banner_status = BannerStatus.SELECTING_WINNER
+    clock.advance(0.25)
+    snap = bot.step()
+    assert snap.pill.confirmed_state == PillState.CHECKMARK
+    assert snap.state == BotState.VERIFYING_OUTCOME
+    assert vis.ocr_calls.count("banner") == 2
+    vis.raw_pill = PillState.NONE
+    vis.banner_status = BannerStatus.GIVEAWAY_WINNER
+    clock.advance(0.25)
+    bot.step()
+    assert bot.state == BotState.HOPPING
+    assert vis.ocr_calls.count("banner") == 3
+
+
+def test_unconfirmed_checkmark_keeps_normal_banner_interval(waiting_bot) -> None:
+    bot, vis, clock = waiting_bot
+    bot.step()
+    clock.advance(1.5)
+    vis.raw_pill = PillState.CHECKMARK
+    vis.banner_status = BannerStatus.SELECTING_WINNER
+    bot.step()
+    assert bot.state == BotState.VERIFYING_OUTCOME
+    assert vis.ocr_calls.count("banner") == 2
+
+
 def test_selecting_winner_grace_window_stay_vs_hop(config: dict) -> None:
     clock = FakeClock()
     ctrl = FakeController()
@@ -464,12 +539,211 @@ def test_verifying_outcome_does_not_bounce_back_on_stale_checkmark_debouncer(con
     assert bot.state == BotState.VERIFYING_OUTCOME
 
     # Winner announced -> must hop cleanly
+    vis.banner_diff = 20.0
     vis.banner_status = BannerStatus.GIVEAWAY_WINNER
     bot.step()
     assert bot.state == BotState.HOPPING
     assert len(ctrl.swipes) == 0  # HOPPING executes on next tick or immediately
     bot.step()
     assert len(ctrl.swipes) == 1
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_giftcard_cli_is_opt_in(monkeypatch, enabled):
+    import main
+
+    argv = ["main.py", "--config", str(ROOT / "config.yaml.example"), "--dry-run"]
+    if enabled:
+        argv.append("--giftcard")
+    monkeypatch.setattr("sys.argv", argv)
+    monkeypatch.setattr(main, "find_bluestacks_window", Mock(return_value=None))
+    monkeypatch.setattr(main, "AdbClient", Mock())
+    monkeypatch.setattr(main, "VisionDetector", Mock(return_value=StubVision()))
+    factory = Mock(wraps=GiveawayStateMachine)
+    monkeypatch.setattr(main, "GiveawayStateMachine", factory)
+    grabber = Mock()
+    grabber.get_frame.return_value = (FakeController().screencap(), 1)
+    monkeypatch.setattr(main, "AsyncFrameGrabber", Mock(return_value=grabber))
+    monkeypatch.setattr(main, "_poll_console_hotkey", lambda: "quit")
+    monkeypatch.setattr(main.time, "sleep", lambda _: None)
+    assert main.main() == 0
+    assert factory.call_args.kwargs["giftcard_only"] is enabled
+
+
+@pytest.mark.parametrize("mode", [RunMode.HOP, RunMode.STAY])
+@pytest.mark.parametrize("is_card", [False, True])
+def test_giftcard_filter_checks_before_enter(config, mode, is_card):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=mode, giftcard_only=True, clock=clock, sleeper=clock.advance)
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    assert ctrl.taps == [(480, 140)]  # Inspecting the pill does not enter.
+    vis.raw_pill = PillState.NONE
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    vis.is_gift_card_modal.return_value = is_card
+    frame = ctrl.screencap()
+    bot.step(frame)
+    vis.is_gift_card_modal.assert_called_once_with(frame, 200, retry=False)
+    if not is_card:
+        assert bot.state == BotState.ENTERING
+        assert not ctrl.swipes
+        assert bot.stats.giftcard_filter_skipped == 0
+        bot.step()
+        assert vis.is_gift_card_modal.call_count == 2
+    assert bot.stats.giveaways_entered == int(is_card)
+    assert bot.stats.giftcard_filter_skipped == int(not is_card)
+    assert bot.mode == mode
+    assert ctrl.backs == 0
+    if is_card:
+        assert ctrl.taps == [(480, 140), (260, 200)]
+        assert not ctrl.swipes
+        assert bot.state == BotState.ENTERED_WAITING
+        vis.raw_pill = PillState.CHECKMARK
+        bot.step()
+        bot.step()
+        assert bot.state == BotState.ENTERED_WAITING
+        vis.is_gift_card_modal.assert_called_once()
+        vis.has_gift_card_amount.assert_not_called()
+    else:
+        assert ctrl.taps == [(480, 140)]
+        assert len(ctrl.swipes) == 1
+        assert bot.state == BotState.SCANNING
+
+
+def test_giftcard_rechecks_missed_label_on_a_fresh_frame(config):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, giftcard_only=True, clock=clock, sleeper=clock.advance)
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    vis.raw_pill = PillState.NONE
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    vis.is_gift_card_modal.side_effect = [False, True]
+    bot.step()
+    assert bot.state == BotState.ENTERING
+    assert ctrl.taps == [(480, 140)] and not ctrl.swipes
+
+    # The modal moved as it finished opening. Only the new button is safe to tap.
+    fresh = ctrl.screencap()
+    vis.detect_enter_modal = Mock(return_value=ModalDetection(
+        ModalAction.ENTER_BUTTON, (265, 310), None, ["Enter Giveaway"]
+    ))
+    bot.step(fresh)
+    vis.is_gift_card_modal.assert_called_with(fresh, 310, retry=True)
+    assert bot.state == BotState.ENTERED_WAITING
+    assert ctrl.taps == [(480, 140), (265, 310)] and not ctrl.swipes
+    assert bot.stats.giveaways_entered == 1
+    assert bot.stats.giftcard_filter_skipped == 0
+
+
+def test_giftcard_retry_respects_restriction_on_new_frame(config):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, giftcard_only=True, clock=clock, sleeper=clock.advance)
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    bot.step()
+    bot.step()
+    vis.modal_action = ModalAction.REGION_RESTRICTED
+    bot.step()
+    vis.is_gift_card_modal.assert_called_once()
+    assert not ctrl.taps and len(ctrl.swipes) == 1
+    assert bot.stats.region_restricted_skipped == 1
+    assert bot.stats.giftcard_filter_skipped == 0
+
+
+def test_giftcard_rechecks_open_modal_on_retry(config):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, giftcard_only=True, clock=clock, sleeper=clock.advance)
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    vis.is_gift_card_modal.side_effect = [False, True, False, False]
+    bot.step()
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERED_WAITING
+    clock.advance(1.6)
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERING
+    bot.step()
+    assert [call.kwargs["retry"] for call in vis.is_gift_card_modal.call_args_list] == [False, True, False, True]
+    assert ctrl.taps == [(260, 200)]
+    assert len(ctrl.swipes) == 1
+    assert bot.stats.giveaways_entered == 0
+
+
+@pytest.mark.parametrize("open_pill", [True, False])
+@pytest.mark.parametrize("has_amount", [True, False])
+def test_giftcard_resumes_only_existing_checkmarks_with_amounts(config, open_pill, has_amount):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, giftcard_only=True, clock=clock, sleeper=clock.advance)
+    if open_pill:
+        vis.raw_pill = PillState.GIFT
+        bot.step()
+        bot.step()
+    vis.raw_pill = PillState.CHECKMARK
+    vis.has_gift_card_amount.return_value = has_amount
+    bot.step()
+    vis.has_gift_card_amount.assert_not_called()  # Wait for a stable checkmark.
+    bot.step()
+    if has_amount:
+        assert bot.state == BotState.ENTERED_WAITING
+        clock.advance(2.0)
+        bot.step()
+        bot.step()
+        assert bot.state == BotState.ENTERED_WAITING
+    else:
+        assert bot.state == BotState.SCANNING
+    vis.has_gift_card_amount.assert_called_once()
+    vis.is_gift_card_modal.assert_not_called()
+    assert len(ctrl.swipes) == int(not has_amount)
+    assert len(ctrl.taps) == int(open_pill)
+    assert bot.stats.giveaways_entered == 0
+    assert bot.stats.giftcard_filter_skipped == int(not has_amount)
+
+
+def test_default_mode_resumes_checkmark_without_amount_ocr(config):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=clock.advance)
+    vis.raw_pill = PillState.CHECKMARK
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERED_WAITING
+    vis.has_gift_card_amount.assert_not_called()
+    assert not ctrl.taps and not ctrl.swipes
+
+
+def test_giftcard_unreadable_modal_times_out_and_hops(config, caplog):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, giftcard_only=True, clock=clock, sleeper=clock.advance)
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    vis.raw_pill = PillState.NONE
+    clock.advance(4.6)
+    with caplog.at_level("INFO"):
+        bot.step()
+    assert "Enter button not found" in caplog.text
+    vis.is_gift_card_modal.assert_not_called()
+    assert ctrl.taps == [(480, 140)]
+    assert len(ctrl.swipes) == 1
+    assert bot.stats.giftcard_filter_skipped == 1
+
+
+def test_giftcard_dry_run_never_taps_or_swipes(config):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, giftcard_only=True, dry_run=True, clock=clock, sleeper=clock.advance)
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    bot.step()
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.SCANNING
+    assert not ctrl.swipes and not ctrl.taps and ctrl.backs == 0
+
+
+def test_default_mode_does_not_check_for_gift_cards(config):
+    bot, ctrl, vis, _ = _tap_enter_without_checkmark(config)
+    assert bot.stats.giveaways_entered == 1
+    vis.is_gift_card_modal.assert_not_called()
 
 
 def test_buyer_giveaway_skips_and_hops(config: dict) -> None:
@@ -738,6 +1012,39 @@ def test_scanning_clicks_another_time_immediately_to_continue(config: dict) -> N
     assert ctrl.taps == [(140, 845), (480, 140)]
 
 
+def test_entering_throttles_prompt_ocr_but_still_checks_every_button(config):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=clock.advance)
+    bot.step()  # Prompt OCR in SCANNING must not delay the first ENTERING check.
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    vis.raw_pill = PillState.NONE
+    vis.ocr_calls.clear()
+    for _ in range(6):
+        bot.step()
+        clock.advance(0.25)
+    assert vis.ocr_calls.count("another_time") == 1
+    assert vis.ocr_calls.count("modal") == 6
+    vis.another_time_center = (140, 845)
+    bot.step()
+    assert ctrl.taps[-1] == vis.another_time_center
+    assert bot.state == BotState.SCANNING
+
+
+def test_entering_spaces_full_modal_reads_and_checks_at_timeout(config):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=clock.advance)
+    bot._transition(BotState.ENTERING, "Tapped pill")
+    vis.detect_enter_modal = Mock(wraps=vis.detect_enter_modal)
+    for elapsed in (0, 1.5, 1.75, 2.25, 3.25, 3.5, 4.5):
+        clock.advance(bot.state_entered_at + elapsed - clock())
+        bot.step()
+    full_reads = [call.kwargs["allow_full_roi_fallback"] for call in vis.detect_enter_modal.call_args_list]
+    assert full_reads == [False, True, False, False, True, False, True]
+    assert bot.state == BotState.SCANNING
+
+
 def test_entering_and_waiting_dismiss_another_time_prompt(config: dict) -> None:
     clock = FakeClock()
     ctrl = FakeController()
@@ -938,6 +1245,109 @@ def test_entering_timeout_tap_avoids_chat_zone(config: dict) -> None:
     assert int(960 * 0.55) <= ty <= int(960 * 0.62)
 
 
+@pytest.mark.parametrize("mode", [RunMode.HOP, RunMode.STAY])
+@pytest.mark.parametrize("next_pill", [PillState.GIFT, PillState.NONE])
+def test_single_winner_frame_before_checkmark_completes_cycle(config, mode, next_pill):
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config, mode=mode)
+    vis.banner_status = BannerStatus.GIVEAWAY_WINNER
+    clock.advance(2.1)
+    bot.step()
+    assert bot.state == BotState.VERIFYING_OUTCOME
+    vis.banner_status = BannerStatus.NONE
+    vis.raw_pill = next_pill
+    if next_pill == PillState.GIFT:
+        bot.step()  # Wait for the second frame before acting on a possible manual swipe.
+        assert bot.state == BotState.VERIFYING_OUTCOME
+    clock.advance(4.1)
+    bot.step()
+    assert bot.state == (BotState.HOPPING if mode == RunMode.HOP else BotState.SCANNING)
+    assert bot.stats.giveaways_entered == 1
+    assert len(ctrl.taps) == 2
+
+
+def test_single_winner_frame_preserves_manually_selected_stream(config):
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config)
+    vis.banner_status = BannerStatus.GIVEAWAY_WINNER
+    clock.advance(2.1)
+    bot.step()
+    vis.banner_status = BannerStatus.NONE
+    vis.streamer_handle = "different_store"
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.SCANNING
+    assert bot.stats.streams_visited == 2
+    assert bot.stats.giveaways_entered == 1
+    assert not ctrl.swipes
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_stream_end_keeps_only_settled_entries(config, confirmed):
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config)
+    if confirmed:
+        vis.raw_pill = PillState.CHECKMARK
+        bot.step()
+        bot.step()
+    vis.banner_status = BannerStatus.STREAM_ENDED
+    clock.advance(6.0)
+    bot.step()
+    assert bot.state == BotState.HOPPING
+    assert bot.stats.giveaways_entered == int(confirmed)
+
+
+def test_verification_reuses_unchanged_banner_until_change_or_refresh(config):
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config)
+    clock.advance(2.1)
+    bot.step()
+    assert bot.state == BotState.VERIFYING_OUTCOME
+    vis.ocr_calls.clear()
+    for _ in range(8):
+        bot.step()
+        clock.advance(0.25)
+    assert vis.ocr_calls.count("banner") == 2
+    assert bot.state == BotState.VERIFYING_OUTCOME
+    bot.step()
+    vis.banner_status = BannerStatus.GIVEAWAY_WINNER
+    vis.banner_diff = 12.0
+    clock.advance(0.25)
+    bot.step()
+    assert bot.state == BotState.HOPPING
+    assert vis.ocr_calls.count("banner") == 4
+
+
+def test_verification_forces_fresh_banner_on_deadline(config):
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config)
+    clock.advance(2.1)
+    bot.step()
+    clock.advance(19.75)
+    bot.step()
+    vis.ocr_calls.clear()
+    vis.banner_status = BannerStatus.STREAM_ENDED
+    clock.advance(0.25)
+    bot.step()
+    assert vis.ocr_calls == ["banner"]
+    assert bot.stats.ended_streams_skipped == 1
+    assert bot.state == BotState.HOPPING
+
+
+def test_verification_rechecks_selecting_banner_when_checkmark_returns(config):
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config)
+    vis.banner_status = BannerStatus.SELECTING_WINNER
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.VERIFYING_OUTCOME
+    vis.ocr_calls.clear()
+    vis.banner_status = BannerStatus.NONE
+    vis.raw_pill = PillState.CHECKMARK
+    bot.step()
+    assert not vis.ocr_calls
+    clock.advance(0.25)
+    bot.step()
+    assert vis.ocr_calls == ["banner"]
+    assert bot.state == BotState.ENTERED_WAITING
+    assert not ctrl.swipes
+
+
 def test_verifying_outcome_waits_20s_and_fast_confirms_returning_checkmark(config: dict) -> None:
     """Break wheels that mask the checkmark for ~15-20s must not lose a returning checkmark to OCR lag."""
     assert float(config["behavior"]["outcome_verify_sec"]) == 20.0
@@ -1019,3 +1429,292 @@ def test_active_checkmark_prevents_false_winner_announced_hop(config: dict) -> N
     bot.step()  # confirmed=CHECKMARK -> restores ENTERED_WAITING instead of false "Winner announced -> hopping"
     assert bot.state == BotState.ENTERED_WAITING
     assert len(ctrl.swipes) == 0
+
+
+@pytest.mark.parametrize("via_verify", [False, True])
+@pytest.mark.parametrize("destination", ["blocked_host", "comic_shop"])
+def test_manual_swipe_to_open_modal_before_confirmation(config, via_verify, destination):
+    config["behavior"]["blocked_hosts"] = ["blocked_host"]
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config)
+    if via_verify:
+        clock.advance(2.5)
+        bot.step()
+        assert bot.state == BotState.VERIFYING_OUTCOME
+
+    vis.detect_streamer_handle = lambda _: "next_host" if ctrl.swipes else destination
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    clock.advance(1.6)
+    bot.step()
+    bot.step()
+    if destination == "blocked_host":
+        assert bot.stats.blocked_hosts_skipped == 1
+        assert len(ctrl.swipes) == 1
+        assert ctrl.taps == [(480, 140), (260, 200)]
+    else:
+        assert bot.stats.streams_visited == 2
+        assert bot.state == BotState.ENTERING
+        bot.step()
+        assert bot.state == BotState.ENTERED_WAITING
+        assert not ctrl.swipes
+
+
+@pytest.mark.parametrize("has_modal", [True, False])
+def test_unreadable_host_during_recovery_cannot_reuse_blocklist_result(config, has_modal):
+    config["behavior"]["blocked_hosts"] = ["blocked_host"]
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config)
+    vis.streamer_handle = None
+    vis.modal_action = ModalAction.ENTER_BUTTON if has_modal else ModalAction.NONE
+    vis.raw_pill = PillState.NONE if has_modal else PillState.GIFT
+    clock.advance(3.2)
+    for _ in range(5):
+        bot.step()
+        clock.advance(1.1)
+    assert ctrl.taps == [(480, 140), (260, 200)]
+    assert not ctrl.swipes
+
+    vis.detect_streamer_handle = lambda _: "next_host" if ctrl.swipes else "blocked_host"
+    clock.advance(3.1)
+    bot.step()
+    assert bot.stats.blocked_hosts_skipped == 1
+    assert len(ctrl.swipes) == 1
+    assert len(ctrl.taps) == 2
+
+
+@pytest.mark.parametrize("finish", ["winner", "timeout", "brief_winner"])
+def test_stay_new_giveaway_gets_fresh_retries_after_unconfirmed_entry(config, finish):
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config, mode=RunMode.STAY)
+
+    def interrupt_twice():
+        vis.modal_action = ModalAction.ENTER_BUTTON
+        for _ in range(2):
+            clock.advance(1.6)
+            bot.step()
+            assert bot.state == BotState.ENTERING
+            bot.step()
+            assert bot.state == BotState.ENTERED_WAITING
+        vis.modal_action = ModalAction.NONE
+
+    interrupt_twice()
+    clock.advance(2.5)
+    bot.step()
+    assert bot.state == BotState.VERIFYING_OUTCOME
+    if finish == "timeout":
+        clock.advance(20.1)
+        bot.step()
+    else:
+        vis.banner_status = BannerStatus.GIVEAWAY_WINNER
+        clock.advance(1.0 if finish == "brief_winner" else 4.1)
+        bot.step()
+        vis.banner_status = BannerStatus.NONE
+        if finish == "brief_winner":
+            vis.raw_pill = PillState.GIFT
+            bot.step()
+            bot.step()
+    assert bot.state == BotState.SCANNING
+    assert bot.stats.giveaways_entered == (0 if finish == "timeout" else 1)
+
+    # Giveaway two should tolerate a missing modal and two more interrupted taps.
+    for action in (ModalAction.NONE, ModalAction.ENTER_BUTTON):
+        vis.raw_pill = PillState.GIFT
+        bot.step()
+        bot.step()
+        assert bot.state == BotState.ENTERING
+        vis.raw_pill = PillState.NONE
+        vis.modal_action = action
+        clock.advance(4.6)
+        bot.step()
+        assert bot.state == (BotState.SCANNING if action == ModalAction.NONE else BotState.ENTERED_WAITING)
+    interrupt_twice()
+    assert not ctrl.swipes
+
+
+@pytest.mark.parametrize("via_verify", [False, True])
+def test_recovery_detects_region_restriction_without_white_capsule(config, via_verify):
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config)
+    if via_verify:
+        vis.banner_status = BannerStatus.SELECTING_WINNER
+        bot.step()
+        assert bot.state == BotState.VERIFYING_OUTCOME
+        vis.banner_status = BannerStatus.NONE
+
+    def read_modal(frame, allow_full_roi_fallback=True):
+        vis.modal_action = ModalAction.REGION_RESTRICTED if allow_full_roi_fallback else ModalAction.NONE
+        return StubVision.detect_enter_modal(vis, frame, allow_full_roi_fallback)
+
+    vis.detect_enter_modal = read_modal
+    vis.detect_streamer_handle = lambda _: "next_host" if ctrl.swipes else "card_corner"
+    clock.advance(0.25)
+    bot.step()
+    assert not ctrl.swipes
+    clock.advance(1.6)
+    bot.step()
+    assert bot.stats.region_restricted_skipped == 1
+    assert bot.stats.giveaways_entered == 0
+    assert len(ctrl.swipes) == 1 and ctrl.backs == 0
+
+
+def test_full_modal_ocr_throttled_across_verification_transition(config):
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config)
+    vis.detect_enter_modal = Mock(wraps=vis.detect_enter_modal)
+    clock.advance(2.2)
+    bot.step()
+    assert bot.state == BotState.VERIFYING_OUTCOME
+    for _ in range(5):
+        clock.advance(1.1)
+        bot.step()
+    full_reads = [call.kwargs["allow_full_roi_fallback"] for call in vis.detect_enter_modal.call_args_list]
+    assert full_reads == [True, False, False, False, False, True]
+    assert not ctrl.swipes
+
+
+@pytest.mark.parametrize("via_verify", [False, True])
+def test_interrupted_enter_reemerging_modal_retries_instead_of_hopping(config: dict, via_verify: bool) -> None:
+    """When a break spin interrupts an Enter tap and the modal reemerges, retry entry instead of hopping."""
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config)
+
+    # Break spin obscures modal (modal_action=NONE) and blocks previous tap
+    if via_verify:
+        clock.advance(2.5)
+        bot.step()
+        assert bot.state == BotState.VERIFYING_OUTCOME
+
+    # Break spin finishes and Enter Giveaway modal reemerges -> must retry ENTERING, never hop
+    clock.advance(1.6)
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    bot.step()
+    assert bot.state == BotState.ENTERING
+    assert bot.stats.giveaways_entered == 0
+    assert len(ctrl.swipes) == 0
+
+    bot.step()  # Re-taps Enter Giveaway
+    assert bot.state == BotState.ENTERED_WAITING
+    assert bot.stats.giveaways_entered == 1
+    vis.modal_action = ModalAction.NONE
+    vis.raw_pill = PillState.CHECKMARK
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERED_WAITING
+    assert bot.stats.giveaways_entered == 1
+    assert len(ctrl.swipes) == 0
+
+
+@pytest.mark.parametrize("via_verify", [False, True])
+@pytest.mark.parametrize("mode", [RunMode.HOP, RunMode.STAY])
+def test_interrupted_enter_unconfirmed_gift_rescans_instead_of_cycle_reset(
+    config: dict, via_verify: bool, mode: RunMode
+) -> None:
+    """If an Enter tap never produced a CHECKMARK and GIFT returns on the same host, rescan instead of cycle-reset hopping."""
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config, mode=mode)
+    if via_verify:
+        clock.advance(2.5)
+        bot.step()
+        assert bot.state == BotState.VERIFYING_OUTCOME
+    else:
+        clock.advance(3.2)
+
+    # Break spin cleared and unentered GIFT pill is visible again (no CHECKMARK was ever observed)
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.SCANNING
+    assert bot.stats.giveaways_entered == 0
+    assert len(ctrl.swipes) == 0
+
+    # Re-enter cleanly on SCANNING -> ENTERING -> ENTERED_WAITING -> CHECKMARK confirmed
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERING
+    vis.raw_pill = PillState.NONE
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    bot.step()
+    vis.modal_action = ModalAction.NONE
+    vis.raw_pill = PillState.CHECKMARK
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERED_WAITING
+    assert bot.stats.giveaways_entered == 1
+    assert len(ctrl.swipes) == 0
+
+
+def test_stay_mode_resets_enter_attempts_after_confirmed_entry_and_caps_retries(config: dict) -> None:
+    """Confirmed entry resets per-giveaway retry budget in STAY mode; repeated unconfirmed retries still hop cleanly."""
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    vis.streamer_handle = "break_host"
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.STAY, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    # Giveaway #1 succeeds -> confirmed CHECKMARK must reset _enter_attempts_on_stream
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    vis.raw_pill = PillState.NONE
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    bot.step()
+    vis.modal_action = ModalAction.NONE
+    vis.raw_pill = PillState.CHECKMARK
+    bot.step()
+    bot.step()
+    assert bot._enter_attempts_on_stream == 0
+
+    # Giveaway #1 finishes in STAY mode -> back to SCANNING for Giveaway #2
+    vis.raw_pill = PillState.NONE
+    vis.banner_status = BannerStatus.GIVEAWAY_WINNER
+    clock.advance(2.5)
+    bot.step()
+    clock.advance(4.5)
+    bot.step()
+    assert bot.state == BotState.SCANNING
+
+    # Giveaway #2 interrupted once in ENTERING (4.5s timeout) -> must return to SCANNING (not hop!)
+    vis.banner_status = BannerStatus.NONE
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERING
+    vis.raw_pill = PillState.NONE
+    clock.advance(4.6)
+    bot.step()
+    assert bot.state == BotState.SCANNING
+    assert len(ctrl.swipes) == 0
+
+    # Repeated unconfirmed entry loops in HOP mode are strictly bounded and hop instead of infinite retries
+    bot.set_mode(RunMode.HOP)
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    vis.raw_pill = PillState.NONE
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    bot.step()
+    clock.advance(1.5)
+    for _ in range(3):
+        if bot.state == BotState.HOPPING:
+            break
+        bot.step()
+        if bot.state == BotState.ENTERING:
+            bot.step()
+        clock.advance(1.5)
+    assert bot.state == BotState.HOPPING
+    assert bot.stats.giveaways_entered == 1  # Giveaway #1 stayed counted; unconfirmed Giveaway #2 rolled back
+    assert ctrl.backs == 0
+
+
+def test_entering_single_slow_ocr_frame_checks_fresh_frame_before_timeout(config: dict) -> None:
+    """A single slow OCR pass in ENTERING must check a post-OCR frame before tapping neutral space to exit."""
+    clock = FakeClock()
+    ctrl = FakeController()
+    vis = StubVision()
+    vis.ocr_clock = clock
+    vis.ocr_cost_sec = 5.0
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=lambda _: None)  # type: ignore[arg-type]
+
+    bot._transition(BotState.ENTERING, "Tapped pill")
+    vis.modal_action = ModalAction.NONE
+    bot.step()  # Frame 1 captured at state_elapsed=0.0, OCR burns 5.0s -> must not tap neutral yet
+    assert bot.state == BotState.ENTERING
+    assert ctrl.taps == []
+
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    bot.step()  # Fresh frame at state_elapsed=5.0s finds reemerged button and enters!
+    assert bot.state == BotState.ENTERED_WAITING
+    assert len(ctrl.taps) == 1

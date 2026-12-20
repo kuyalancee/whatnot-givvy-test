@@ -25,6 +25,9 @@ behavior:
   poll_interval_sec: 0.25
   # Slower capture pacing while waiting on an entered giveaway. Pause stops capture.
   idle_poll_interval_sec: 1.0
+  # Seconds between banner checks while a checkmark is confirmed and visible.
+  # For multiple instances, try 5.0 together with vision.ocr_threads set to 2.
+  checkmark_banner_interval_sec: 1.5
   # In HOP mode, after at least N hops down, randomly choose UP vs DOWN on each hop
   min_down_hops_before_random: 2
   random_up_chance: 0.50

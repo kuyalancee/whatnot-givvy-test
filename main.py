@@ -190,6 +190,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Whatnot BlueStacks Giveaway Automation (ADB + OpenCV)")
     parser.add_argument("--config", default="config.yaml", help="Path to config.yaml")
     parser.add_argument("--mode", choices=["stay", "hop"], default=None, help="Initial mode (default from config.yaml)")
+    parser.add_argument(
+        "--giftcard", action="store_true",
+        help="Only enter giveaways labeled '$X Whatnot Gift Card'. Hop past others even in stay mode.",
+    )
     parser.add_argument("--debug", action="store_true", help="Show live OpenCV debug overlay window")
     parser.add_argument(
         "--capture", choices=["adb", "window"], default="adb",
@@ -257,7 +261,9 @@ def main() -> int:
 
     vision = VisionDetector(config)
     init_mode = RunMode(args.mode) if args.mode else None
-    bot = GiveawayStateMachine(adb, vision, config, mode=init_mode, dry_run=args.dry_run)
+    bot = GiveawayStateMachine(
+        adb, vision, config, mode=init_mode, dry_run=args.dry_run, giftcard_only=args.giftcard
+    )
 
     overlay: Optional[DebugOverlay] = None
     if args.debug:
@@ -277,8 +283,9 @@ def main() -> int:
     consecutive_adb_errors = 0
     last_focus_check_at = 0.0
     logger.info(
-        "Started Whatnot Giveaway Bot | mode=%s | dry_run=%s | pie64=%s | blocked_hosts=%d | Hotkeys: [m]=toggle stay/hop, [p]=pause, [q]=quit",
+        "Started Whatnot Giveaway Bot | mode=%s | giftcard=%s | dry_run=%s | pie64=%s | blocked_hosts=%d | Hotkeys: [m]=toggle stay/hop, [p]=pause, [q]=quit",
         bot.mode.value.upper(),
+        args.giftcard,
         args.dry_run,
         args.pie64,
         len(bot.blocked_hosts),
@@ -376,9 +383,10 @@ def main() -> int:
         if overlay is not None:
             overlay.close()
         logger.info(
-            "Session summary: streams=%d, entered=%d, buyer_skipped=%d, region_skipped=%d, blocked_skipped=%d, ended_skipped=%d, stalls=%d",
+            "Session summary: streams=%d, entered=%d, giftcard_filter_skipped=%d, buyer_skipped=%d, region_skipped=%d, blocked_skipped=%d, ended_skipped=%d, stalls=%d",
             bot.stats.streams_visited,
             bot.stats.giveaways_entered,
+            bot.stats.giftcard_filter_skipped,
             bot.stats.buyer_giveaways_skipped,
             bot.stats.region_restricted_skipped,
             bot.stats.blocked_hosts_skipped,

@@ -15,6 +15,7 @@ from src.vision import (
     PillState,
     VisionDetector,
     crop_bluestacks_screenshot,
+    roi_to_pixels,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -116,6 +117,66 @@ def test_pill_detection_across_all_refs(detector: VisionDetector, filename: str,
     )
 
 
+def _window_crop(filename: str):
+    """Restore a top-right crop to its original 540x960 Android coordinates."""
+    crop = _load_viewport(filename)
+    h, w = crop.shape[:2]
+    return cv2.copyMakeBorder(crop, 0, 960 - h, 540 - w, 0, cv2.BORDER_CONSTANT)
+
+
+def test_expeditionbreaks_checkmark_over_bright_cards(detector: VisionDetector) -> None:
+    detector.debouncer.reset()
+    frame = _window_crop("expeditionbreaks_checkmark_crop.png")
+    first = detector.detect_pill(frame)
+    assert first.raw_state == PillState.CHECKMARK
+    assert first.confirmed_state == PillState.NONE
+    assert detector.detect_pill(frame).confirmed_state == PillState.CHECKMARK
+
+
+@pytest.mark.parametrize("filename,has_amount", [
+    ("gift_card_entered_whole_screen.png", True),
+    ("540x960_GiftCard_Entered.png", True),
+    ("entered_whole_screen.png", False),
+    ("expeditionbreaks_checkmark_crop.png", False),
+])
+def test_gift_card_amount_above_checkmark(detector, filename, has_amount):
+    frame = _window_crop(filename) if filename.endswith("_crop.png") else _load_viewport(filename)
+    pill = detector.detect_pill(frame, use_debouncer=False)
+    assert pill.raw_state == PillState.CHECKMARK
+    assert detector.has_gift_card_amount(frame, pill) is has_amount
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("$15", True), ("$ 25.00", True), ("165", False), ("Bid $5", False), ("$5 off", False),
+])
+def test_checked_pill_requires_a_standalone_amount(detector, monkeypatch, text, expected):
+    frame = _load_viewport("540x960_GiftCard_Entered.png")
+    pill = detector.detect_pill(frame, use_debouncer=False)
+    monkeypatch.setattr(detector, "_run_ocr", lambda crop: [([], text, 0.9)])
+    assert detector.has_gift_card_amount(frame, pill) is expected
+
+
+def test_gift_card_amount_cannot_authorize_a_new_entry(detector):
+    frame = _load_viewport("gift_card_unentered_whole_screen.png")
+    pill = detector.detect_pill(frame, use_debouncer=False)
+    assert pill.raw_state == PillState.GIFT
+    assert not detector.has_gift_card_amount(frame, pill)
+
+
+def test_gift_over_bright_cards_and_lookalike(detector: VisionDetector) -> None:
+    detector.debouncer.reset()
+    assert detector.detect_pill(_window_crop("bright_background_no_gift_crop.png")).raw_state == PillState.NONE
+    first = detector.detect_pill(_window_crop("gift_over_bright_cards_crop.png"))
+    assert first.raw_state == PillState.GIFT
+    assert first.confirmed_state == PillState.NONE
+    second = detector.detect_pill(_window_crop("gift_over_bright_cards_21_entries_crop.png"))
+    assert second.raw_state == second.confirmed_state == PillState.GIFT
+    for detection in (first, second):
+        assert detection.gift_center is not None
+        x, y = detection.gift_center
+        assert 0.75 < x / 540 < 0.94 and 0.14 < y / 960 < 0.22
+
+
 def test_debouncer_requires_confirm_frames(detector: VisionDetector) -> None:
     detector.debouncer.reset()
     unentered = _load_viewport("unentered_whole_screen.png")
@@ -133,12 +194,12 @@ def test_debouncer_requires_confirm_frames(detector: VisionDetector) -> None:
 
 
 @pytest.mark.parametrize(
-    "filename,min_y_ratio,max_y_ratio",
+    "filename,min_y_ratio,max_y_ratio,is_gift_card",
     [
-        ("enter_giveaway_whole_screen.png", 0.10, 0.25),
-        ("unfollowed_host_unentered_giveaway.png", 0.10, 0.25),
-        ("gift_card_enter_whole_screen.png", 0.24, 0.42),
-        ("540x960_GiftCard_Entering.png", 0.42, 0.60),
+        ("enter_giveaway_whole_screen.png", 0.10, 0.25, False),
+        ("unfollowed_host_unentered_giveaway.png", 0.10, 0.25, False),
+        ("gift_card_enter_whole_screen.png", 0.24, 0.42, True),
+        ("540x960_GiftCard_Entering.png", 0.42, 0.60, True),
     ],
 )
 def test_enter_modal_detection(
@@ -146,6 +207,7 @@ def test_enter_modal_detection(
     filename: str,
     min_y_ratio: float,
     max_y_ratio: float,
+    is_gift_card: bool,
 ) -> None:
     frame = _load_viewport(filename)
     modal = detector.detect_enter_modal(frame)
@@ -153,6 +215,75 @@ def test_enter_modal_detection(
     assert modal.button_center is not None
     y_ratio = modal.button_center[1] / float(frame.shape[0])
     assert min_y_ratio <= y_ratio <= max_y_ratio, f"{filename}: y_ratio={y_ratio:.3f}"
+    assert detector.is_gift_card_modal(frame, modal.button_center[1]) is is_gift_card
+
+
+@pytest.mark.parametrize("size", [None, (540, 960)])
+def test_gift_card_label_over_chat(detector: VisionDetector, size) -> None:
+    desktop = _load_viewport("edge_case_giftcard_flag_1.png")
+    h, w = desktop.shape[:2]
+    # Only the Android viewport in this desktop capture, excluding the adjacent terminal.
+    x1, y1, x2, y2 = roi_to_pixels([0.0054, 0.0472, 0.2883, 0.9167], w, h)
+    frame = desktop[y1:y2, x1:x2]
+    if size:
+        frame = cv2.resize(frame, size, interpolation=cv2.INTER_LINEAR)
+    modal = detector.detect_enter_modal(frame, allow_full_roi_fallback=False)
+    assert modal.action == ModalAction.ENTER_BUTTON
+    assert modal.button_center is not None
+    # The dim chat ending in "or leafs?" touches the white $5 label.
+    assert detector.is_gift_card_modal(frame, modal.button_center[1])
+
+
+def test_gift_card_depends_on_label_alone(detector: VisionDetector) -> None:
+    frame = _load_viewport("540x960_GiftCard_Entering.png")
+    h = frame.shape[0]
+    modal = detector.detect_enter_modal(frame)
+    assert modal.action == ModalAction.ENTER_BUTTON
+    y = modal.button_center[1]
+    # Hide the artwork but leave the printed amount and label intact.
+    no_art = frame.copy()
+    no_art[:round(h * 0.34)] = 0
+    assert detector.is_gift_card_modal(no_art, y)
+    # Preserve the art and the amount, obscuring only "Whatnot Gift Card".
+    frame[round(h * 0.36):round(h * 0.40), round(frame.shape[1] * 0.12):] = 0
+    assert not detector.is_gift_card_modal(frame, y)
+    assert not detector.is_gift_card_modal(frame, y, retry=True)
+
+
+@pytest.mark.parametrize("filename,window_width,expected", [
+    ("gift_card_enter_whole_screen.png", 480, True),  # Original OCR lost the dollar sign.
+    ("gift_card_enter_whole_screen.png", 288, True),  # Original OCR read "Whstnat".
+    ("540x960_GiftCard_Entering.png", 225, True),
+    ("enter_giveaway_whole_screen.png", 480, False),
+    ("unfollowed_host_unentered_giveaway.png", 480, False),
+])
+def test_gift_card_retry_on_rescaled_window(detector, filename, window_width, expected):
+    # Window capture scales a rendered BlueStacks child back to the Android resolution.
+    window = cv2.resize(_load_viewport(filename), (window_width, round(window_width * 16 / 9)))
+    frame = cv2.resize(window, (540, 960))
+    modal = detector.detect_enter_modal(frame, allow_full_roi_fallback=False)
+    assert modal.action == ModalAction.ENTER_BUTTON
+    assert detector.is_gift_card_modal(frame, modal.button_center[1], retry=True) is expected
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("$15 Whatnot Gift Card", True),
+    ("$ 25.00 WHATNOT GiftCard", True),
+    ("S5WhatnotGiftCard", True),  # RapidOCR can confuse $ with S.
+    ("$5", False),
+    ("$15 Giveaway", False),
+    ("$10 Amazon Gift Card", False),
+    ("Whatnot Gift Card", False),
+    ("Win a $10 Whatnot Gift Card", False),
+    ("$10 Whatnot Gift Card Sleeve", False),
+    ("", False),
+])
+def test_gift_card_requires_complete_label(detector, monkeypatch, text, expected):
+    frame = _load_viewport("gift_card_enter_whole_screen.png")
+    hits = [([], text, 0.9)] if text else []
+    monkeypatch.setattr(detector, "_run_ocr", lambda crop: hits)
+    assert detector.is_gift_card_modal(frame, round(frame.shape[0] * 0.30)) is expected
+    assert detector.is_gift_card_modal(frame, round(frame.shape[0] * 0.30), retry=True) is expected
 
 
 def test_banner_ocr_selecting_and_winner(detector: VisionDetector) -> None:

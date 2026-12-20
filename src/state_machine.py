@@ -62,6 +62,7 @@ class BotStats:
     blocked_hosts_skipped: int = 0
     stalls_recovered: int = 0
     ended_streams_skipped: int = 0
+    giftcard_filter_skipped: int = 0
 
 
 @dataclass
@@ -88,6 +89,8 @@ class GiveawayStateMachine:
         dry_run: bool = False,
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
+        *,
+        giftcard_only: bool = False,
     ) -> None:
         self.controller = controller
         self.vision = vision
@@ -99,6 +102,7 @@ class GiveawayStateMachine:
         default_mode = RunMode(self.beh.get("default_mode", "stay"))
         self.mode: RunMode = mode or default_mode
         self.dry_run = dry_run
+        self.giftcard_only = giftcard_only
         self.clock = clock
         self.sleeper = sleeper
 
@@ -255,7 +259,7 @@ class GiveawayStateMachine:
             return
 
         if pill.confirmed_state == PillState.CHECKMARK:
-            self._begin_giveaway_wait(frame, "Checkmark already active -> waiting")
+            self._handle_existing_checkmark(frame, pill)
             return
 
         if pill.confirmed_state == PillState.GIFT and pill.gift_center is not None:
@@ -494,11 +498,28 @@ class GiveawayStateMachine:
         self._transition(BotState.HOPPING, reason)
         self._handle_hopping(frame)
 
-    def _handle_entering(self, frame: np.ndarray, pill: PillDetection, state_elapsed: float = 0.0) -> None:
-        # If checkmark already appeared (e.g. instant transition), treat as entered
-        if pill.confirmed_state == PillState.CHECKMARK:
+    def _skip_unverified_gift_card(self, frame: np.ndarray) -> None:
+        self.stats.giftcard_filter_skipped += 1
+        self._pending_hop_dead = True
+        self._transition(BotState.HOPPING, "Whatnot Gift Card label not verified -> hopping")
+        self._handle_hopping(frame)
+
+    def _handle_existing_checkmark(self, frame: np.ndarray, pill: PillDetection) -> None:
+        if self.giftcard_only:
+            # An existing entry has no Enter modal. The amount can only resume waiting.
+            if self.vision.has_gift_card_amount(frame, pill):
+                self._begin_giveaway_wait(frame, "Existing checkmark with gift card amount -> waiting")
+            else:
+                self._skip_unverified_gift_card(frame)
+        elif self.state == BotState.ENTERING:
             self.stats.giveaways_entered += 1
             self._begin_giveaway_wait(frame, "Checkmark confirmed")
+        else:
+            self._begin_giveaway_wait(frame, "Checkmark already active -> waiting")
+
+    def _handle_entering(self, frame: np.ndarray, pill: PillDetection, state_elapsed: float = 0.0) -> None:
+        if pill.confirmed_state == PillState.CHECKMARK:
+            self._handle_existing_checkmark(frame, pill)
             return
 
         # Check the capsule on every frame. Always try the full region before giving up.
@@ -511,6 +532,9 @@ class GiveawayStateMachine:
 
         if modal.action == ModalAction.ENTER_BUTTON and modal.button_center is not None:
             bx, by = modal.button_center
+            if self.giftcard_only and not self.vision.is_gift_card_modal(frame, by):
+                self._skip_unverified_gift_card(frame)
+                return
             if self.dry_run:
                 self.last_action = f"[DRY-RUN] Would tap Enter button at ({bx}, {by})"
                 logger.info(self.last_action)
@@ -530,6 +554,9 @@ class GiveawayStateMachine:
 
         # Modal timeout (~4.5s based on capture time so one slow OCR pass inspects a fresh frame first)
         if timed_out:
+            if self.giftcard_only:
+                self._skip_unverified_gift_card(frame)
+                return
             if not self.dry_run:
                 self._tap_neutral(frame, settle_sec=0.6)
             if self._enter_attempts_on_stream >= 2:

@@ -67,6 +67,8 @@ class StubVision:
         self.debouncer = FrameDebouncer(confirm_frames)
         self.raw_pill = PillState.NONE
         self.modal_action = ModalAction.NONE
+        self.is_gift_card_modal = Mock(return_value=False)
+        self.has_gift_card_amount = Mock(return_value=False)
         self.another_time_center: Optional[Tuple[int, int]] = None
         self.poll_close_center: Optional[Tuple[int, int]] = None
         self.banner_status = BannerStatus.NONE
@@ -544,6 +546,150 @@ def test_verifying_outcome_does_not_bounce_back_on_stale_checkmark_debouncer(con
     assert len(ctrl.swipes) == 0  # HOPPING executes on next tick or immediately
     bot.step()
     assert len(ctrl.swipes) == 1
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_giftcard_cli_is_opt_in(monkeypatch, enabled):
+    import main
+
+    argv = ["main.py", "--config", str(ROOT / "config.yaml.example"), "--dry-run"]
+    if enabled:
+        argv.append("--giftcard")
+    monkeypatch.setattr("sys.argv", argv)
+    monkeypatch.setattr(main, "find_bluestacks_window", Mock(return_value=None))
+    monkeypatch.setattr(main, "AdbClient", Mock())
+    monkeypatch.setattr(main, "VisionDetector", Mock(return_value=StubVision()))
+    factory = Mock(wraps=GiveawayStateMachine)
+    monkeypatch.setattr(main, "GiveawayStateMachine", factory)
+    grabber = Mock()
+    grabber.get_frame.return_value = (FakeController().screencap(), 1)
+    monkeypatch.setattr(main, "AsyncFrameGrabber", Mock(return_value=grabber))
+    monkeypatch.setattr(main, "_poll_console_hotkey", lambda: "quit")
+    monkeypatch.setattr(main.time, "sleep", lambda _: None)
+    assert main.main() == 0
+    assert factory.call_args.kwargs["giftcard_only"] is enabled
+
+
+@pytest.mark.parametrize("mode", [RunMode.HOP, RunMode.STAY])
+@pytest.mark.parametrize("is_card", [False, True])
+def test_giftcard_filter_checks_before_enter(config, mode, is_card):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=mode, giftcard_only=True, clock=clock, sleeper=clock.advance)
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    assert ctrl.taps == [(480, 140)]  # Inspecting the pill does not enter.
+    vis.raw_pill = PillState.NONE
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    vis.is_gift_card_modal.return_value = is_card
+    frame = ctrl.screencap()
+    bot.step(frame)
+    vis.is_gift_card_modal.assert_called_once_with(frame, 200)
+    assert bot.stats.giveaways_entered == int(is_card)
+    assert bot.stats.giftcard_filter_skipped == int(not is_card)
+    assert bot.mode == mode
+    assert ctrl.backs == 0
+    if is_card:
+        assert ctrl.taps == [(480, 140), (260, 200)]
+        assert not ctrl.swipes
+        assert bot.state == BotState.ENTERED_WAITING
+        vis.raw_pill = PillState.CHECKMARK
+        bot.step()
+        bot.step()
+        assert bot.state == BotState.ENTERED_WAITING
+        vis.is_gift_card_modal.assert_called_once()
+        vis.has_gift_card_amount.assert_not_called()
+    else:
+        assert ctrl.taps == [(480, 140)]
+        assert len(ctrl.swipes) == 1
+        assert bot.state == BotState.SCANNING
+
+
+def test_giftcard_rechecks_open_modal_on_retry(config):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, giftcard_only=True, clock=clock, sleeper=clock.advance)
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    vis.is_gift_card_modal.side_effect = [True, False]
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERED_WAITING
+    clock.advance(1.6)
+    bot.step()
+    bot.step()
+    assert ctrl.taps == [(260, 200)]
+    assert len(ctrl.swipes) == 1
+    assert bot.stats.giveaways_entered == 0
+
+
+@pytest.mark.parametrize("open_pill", [True, False])
+@pytest.mark.parametrize("has_amount", [True, False])
+def test_giftcard_resumes_only_existing_checkmarks_with_amounts(config, open_pill, has_amount):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, giftcard_only=True, clock=clock, sleeper=clock.advance)
+    if open_pill:
+        vis.raw_pill = PillState.GIFT
+        bot.step()
+        bot.step()
+    vis.raw_pill = PillState.CHECKMARK
+    vis.has_gift_card_amount.return_value = has_amount
+    bot.step()
+    vis.has_gift_card_amount.assert_not_called()  # Wait for a stable checkmark.
+    bot.step()
+    if has_amount:
+        assert bot.state == BotState.ENTERED_WAITING
+        clock.advance(2.0)
+        bot.step()
+        bot.step()
+        assert bot.state == BotState.ENTERED_WAITING
+    else:
+        assert bot.state == BotState.SCANNING
+    vis.has_gift_card_amount.assert_called_once()
+    vis.is_gift_card_modal.assert_not_called()
+    assert len(ctrl.swipes) == int(not has_amount)
+    assert len(ctrl.taps) == int(open_pill)
+    assert bot.stats.giveaways_entered == 0
+    assert bot.stats.giftcard_filter_skipped == int(not has_amount)
+
+
+def test_default_mode_resumes_checkmark_without_amount_ocr(config):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=clock.advance)
+    vis.raw_pill = PillState.CHECKMARK
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERED_WAITING
+    vis.has_gift_card_amount.assert_not_called()
+    assert not ctrl.taps and not ctrl.swipes
+
+
+def test_giftcard_unreadable_modal_times_out_and_hops(config):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, giftcard_only=True, clock=clock, sleeper=clock.advance)
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    vis.raw_pill = PillState.NONE
+    clock.advance(4.6)
+    bot.step()
+    assert ctrl.taps == [(480, 140)]
+    assert len(ctrl.swipes) == 1
+    assert bot.stats.giftcard_filter_skipped == 1
+
+
+def test_giftcard_dry_run_never_taps_or_swipes(config):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, giftcard_only=True, dry_run=True, clock=clock, sleeper=clock.advance)
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.SCANNING
+    assert not ctrl.swipes and not ctrl.taps and ctrl.backs == 0
+
+
+def test_default_mode_does_not_check_for_gift_cards(config):
+    bot, ctrl, vis, _ = _tap_enter_without_checkmark(config)
+    assert bot.stats.giveaways_entered == 1
+    vis.is_gift_card_modal.assert_not_called()
 
 
 def test_buyer_giveaway_skips_and_hops(config: dict) -> None:

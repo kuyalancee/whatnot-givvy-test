@@ -132,6 +132,36 @@ def test_expeditionbreaks_checkmark_over_bright_cards(detector: VisionDetector) 
     assert detector.detect_pill(frame).confirmed_state == PillState.CHECKMARK
 
 
+@pytest.mark.parametrize("filename,has_amount", [
+    ("gift_card_entered_whole_screen.png", True),
+    ("540x960_GiftCard_Entered.png", True),
+    ("entered_whole_screen.png", False),
+    ("expeditionbreaks_checkmark_crop.png", False),
+])
+def test_gift_card_amount_above_checkmark(detector, filename, has_amount):
+    frame = _window_crop(filename) if filename.endswith("_crop.png") else _load_viewport(filename)
+    pill = detector.detect_pill(frame, use_debouncer=False)
+    assert pill.raw_state == PillState.CHECKMARK
+    assert detector.has_gift_card_amount(frame, pill) is has_amount
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("$15", True), ("$ 25.00", True), ("165", False), ("Bid $5", False), ("$5 off", False),
+])
+def test_checked_pill_requires_a_standalone_amount(detector, monkeypatch, text, expected):
+    frame = _load_viewport("540x960_GiftCard_Entered.png")
+    pill = detector.detect_pill(frame, use_debouncer=False)
+    monkeypatch.setattr(detector, "_run_ocr", lambda crop: [([], text, 0.9)])
+    assert detector.has_gift_card_amount(frame, pill) is expected
+
+
+def test_gift_card_amount_cannot_authorize_a_new_entry(detector):
+    frame = _load_viewport("gift_card_unentered_whole_screen.png")
+    pill = detector.detect_pill(frame, use_debouncer=False)
+    assert pill.raw_state == PillState.GIFT
+    assert not detector.has_gift_card_amount(frame, pill)
+
+
 def test_gift_over_bright_cards_and_lookalike(detector: VisionDetector) -> None:
     detector.debouncer.reset()
     assert detector.detect_pill(_window_crop("bright_background_no_gift_crop.png")).raw_state == PillState.NONE
@@ -163,12 +193,12 @@ def test_debouncer_requires_confirm_frames(detector: VisionDetector) -> None:
 
 
 @pytest.mark.parametrize(
-    "filename,min_y_ratio,max_y_ratio",
+    "filename,min_y_ratio,max_y_ratio,is_gift_card",
     [
-        ("enter_giveaway_whole_screen.png", 0.10, 0.25),
-        ("unfollowed_host_unentered_giveaway.png", 0.10, 0.25),
-        ("gift_card_enter_whole_screen.png", 0.24, 0.42),
-        ("540x960_GiftCard_Entering.png", 0.42, 0.60),
+        ("enter_giveaway_whole_screen.png", 0.10, 0.25, False),
+        ("unfollowed_host_unentered_giveaway.png", 0.10, 0.25, False),
+        ("gift_card_enter_whole_screen.png", 0.24, 0.42, True),
+        ("540x960_GiftCard_Entering.png", 0.42, 0.60, True),
     ],
 )
 def test_enter_modal_detection(
@@ -176,6 +206,7 @@ def test_enter_modal_detection(
     filename: str,
     min_y_ratio: float,
     max_y_ratio: float,
+    is_gift_card: bool,
 ) -> None:
     frame = _load_viewport(filename)
     modal = detector.detect_enter_modal(frame)
@@ -183,6 +214,41 @@ def test_enter_modal_detection(
     assert modal.button_center is not None
     y_ratio = modal.button_center[1] / float(frame.shape[0])
     assert min_y_ratio <= y_ratio <= max_y_ratio, f"{filename}: y_ratio={y_ratio:.3f}"
+    assert detector.is_gift_card_modal(frame, modal.button_center[1]) is is_gift_card
+
+
+def test_gift_card_depends_on_label_alone(detector: VisionDetector) -> None:
+    frame = _load_viewport("540x960_GiftCard_Entering.png")
+    h = frame.shape[0]
+    modal = detector.detect_enter_modal(frame)
+    assert modal.action == ModalAction.ENTER_BUTTON
+    y = modal.button_center[1]
+    # Hide the artwork but leave the printed amount and label intact.
+    no_art = frame.copy()
+    no_art[:round(h * 0.34)] = 0
+    assert detector.is_gift_card_modal(no_art, y)
+    # Preserve the art and the amount, obscuring only "Whatnot Gift Card".
+    frame[round(h * 0.36):round(h * 0.40), round(frame.shape[1] * 0.12):] = 0
+    assert not detector.is_gift_card_modal(frame, y)
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("$15 Whatnot Gift Card", True),
+    ("$ 25.00 WHATNOT GiftCard", True),
+    ("S5WhatnotGiftCard", True),  # RapidOCR can confuse $ with S.
+    ("$5", False),
+    ("$15 Giveaway", False),
+    ("$10 Amazon Gift Card", False),
+    ("Whatnot Gift Card", False),
+    ("Win a $10 Whatnot Gift Card", False),
+    ("$10 Whatnot Gift Card Sleeve", False),
+    ("", False),
+])
+def test_gift_card_requires_complete_label(detector, monkeypatch, text, expected):
+    frame = _load_viewport("gift_card_enter_whole_screen.png")
+    hits = [([], text, 0.9)] if text else []
+    monkeypatch.setattr(detector, "_run_ocr", lambda crop: hits)
+    assert detector.is_gift_card_modal(frame, round(frame.shape[0] * 0.30)) is expected
 
 
 def test_banner_ocr_selecting_and_winner(detector: VisionDetector) -> None:

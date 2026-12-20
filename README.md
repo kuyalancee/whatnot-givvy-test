@@ -30,6 +30,7 @@ python -m pip install -r requirements.txt
 ```powershell
    python main.py 
    python main.py --debug  # to display debug window
+   python main.py --giftcard  # only enter Whatnot gift card giveaways
 ```
 
 ### controls:

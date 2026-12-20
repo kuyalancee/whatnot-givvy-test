@@ -15,6 +15,7 @@ from src.vision import (
     PillState,
     VisionDetector,
     crop_bluestacks_screenshot,
+    roi_to_pixels,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -215,6 +216,22 @@ def test_enter_modal_detection(
     y_ratio = modal.button_center[1] / float(frame.shape[0])
     assert min_y_ratio <= y_ratio <= max_y_ratio, f"{filename}: y_ratio={y_ratio:.3f}"
     assert detector.is_gift_card_modal(frame, modal.button_center[1]) is is_gift_card
+
+
+@pytest.mark.parametrize("size", [None, (540, 960)])
+def test_gift_card_label_over_chat(detector: VisionDetector, size) -> None:
+    desktop = _load_viewport("edge_case_giftcard_flag_1.png")
+    h, w = desktop.shape[:2]
+    # Only the Android viewport in this desktop capture, excluding the adjacent terminal.
+    x1, y1, x2, y2 = roi_to_pixels([0.0054, 0.0472, 0.2883, 0.9167], w, h)
+    frame = desktop[y1:y2, x1:x2]
+    if size:
+        frame = cv2.resize(frame, size, interpolation=cv2.INTER_LINEAR)
+    modal = detector.detect_enter_modal(frame, allow_full_roi_fallback=False)
+    assert modal.action == ModalAction.ENTER_BUTTON
+    assert modal.button_center is not None
+    # The dim chat ending in "or leafs?" touches the white $5 label.
+    assert detector.is_gift_card_modal(frame, modal.button_center[1])
 
 
 def test_gift_card_depends_on_label_alone(detector: VisionDetector) -> None:

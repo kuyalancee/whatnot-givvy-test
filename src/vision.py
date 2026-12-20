@@ -465,7 +465,9 @@ class VisionDetector:
             scale = min(2.0, 960.0 / max(crop.shape[:2]))
             ocr_input = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
         else:
-            ocr_input = preprocess_for_ocr(crop)
+            # Dim chat behind the translucent modal can merge into the white label.
+            white = cv2.normalize(_white_intensity(crop), None, 0, 255, cv2.NORM_MINMAX)
+            ocr_input = preprocess_for_ocr(cv2.cvtColor(white, cv2.COLOR_GRAY2BGR))
         hits = self._run_ocr(ocr_input)
         for _, text, _ in hits:
             # RapidOCR reads "$5" as "S5" on some captures and often collapses spaces.

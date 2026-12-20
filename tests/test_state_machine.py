@@ -584,7 +584,13 @@ def test_giftcard_filter_checks_before_enter(config, mode, is_card):
     vis.is_gift_card_modal.return_value = is_card
     frame = ctrl.screencap()
     bot.step(frame)
-    vis.is_gift_card_modal.assert_called_once_with(frame, 200)
+    vis.is_gift_card_modal.assert_called_once_with(frame, 200, retry=False)
+    if not is_card:
+        assert bot.state == BotState.ENTERING
+        assert not ctrl.swipes
+        assert bot.stats.giftcard_filter_skipped == 0
+        bot.step()
+        assert vis.is_gift_card_modal.call_count == 2
     assert bot.stats.giveaways_entered == int(is_card)
     assert bot.stats.giftcard_filter_skipped == int(not is_card)
     assert bot.mode == mode
@@ -605,17 +611,61 @@ def test_giftcard_filter_checks_before_enter(config, mode, is_card):
         assert bot.state == BotState.SCANNING
 
 
+def test_giftcard_rechecks_missed_label_on_a_fresh_frame(config):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, giftcard_only=True, clock=clock, sleeper=clock.advance)
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    vis.raw_pill = PillState.NONE
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    vis.is_gift_card_modal.side_effect = [False, True]
+    bot.step()
+    assert bot.state == BotState.ENTERING
+    assert ctrl.taps == [(480, 140)] and not ctrl.swipes
+
+    # The modal moved as it finished opening. Only the new button is safe to tap.
+    fresh = ctrl.screencap()
+    vis.detect_enter_modal = Mock(return_value=ModalDetection(
+        ModalAction.ENTER_BUTTON, (265, 310), None, ["Enter Giveaway"]
+    ))
+    bot.step(fresh)
+    vis.is_gift_card_modal.assert_called_with(fresh, 310, retry=True)
+    assert bot.state == BotState.ENTERED_WAITING
+    assert ctrl.taps == [(480, 140), (265, 310)] and not ctrl.swipes
+    assert bot.stats.giveaways_entered == 1
+    assert bot.stats.giftcard_filter_skipped == 0
+
+
+def test_giftcard_retry_respects_restriction_on_new_frame(config):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, giftcard_only=True, clock=clock, sleeper=clock.advance)
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    bot.step()
+    bot.step()
+    vis.modal_action = ModalAction.REGION_RESTRICTED
+    bot.step()
+    vis.is_gift_card_modal.assert_called_once()
+    assert not ctrl.taps and len(ctrl.swipes) == 1
+    assert bot.stats.region_restricted_skipped == 1
+    assert bot.stats.giftcard_filter_skipped == 0
+
+
 def test_giftcard_rechecks_open_modal_on_retry(config):
     clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
     bot = GiveawayStateMachine(ctrl, vis, config, giftcard_only=True, clock=clock, sleeper=clock.advance)
     vis.modal_action = ModalAction.ENTER_BUTTON
-    vis.is_gift_card_modal.side_effect = [True, False]
+    vis.is_gift_card_modal.side_effect = [False, True, False, False]
+    bot.step()
     bot.step()
     bot.step()
     assert bot.state == BotState.ENTERED_WAITING
     clock.advance(1.6)
     bot.step()
     bot.step()
+    assert bot.state == BotState.ENTERING
+    bot.step()
+    assert [call.kwargs["retry"] for call in vis.is_gift_card_modal.call_args_list] == [False, True, False, True]
     assert ctrl.taps == [(260, 200)]
     assert len(ctrl.swipes) == 1
     assert bot.stats.giveaways_entered == 0
@@ -662,7 +712,7 @@ def test_default_mode_resumes_checkmark_without_amount_ocr(config):
     assert not ctrl.taps and not ctrl.swipes
 
 
-def test_giftcard_unreadable_modal_times_out_and_hops(config):
+def test_giftcard_unreadable_modal_times_out_and_hops(config, caplog):
     clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
     bot = GiveawayStateMachine(ctrl, vis, config, giftcard_only=True, clock=clock, sleeper=clock.advance)
     vis.raw_pill = PillState.GIFT
@@ -670,7 +720,10 @@ def test_giftcard_unreadable_modal_times_out_and_hops(config):
     bot.step()
     vis.raw_pill = PillState.NONE
     clock.advance(4.6)
-    bot.step()
+    with caplog.at_level("INFO"):
+        bot.step()
+    assert "Enter button not found" in caplog.text
+    vis.is_gift_card_modal.assert_not_called()
     assert ctrl.taps == [(480, 140)]
     assert len(ctrl.swipes) == 1
     assert bot.stats.giftcard_filter_skipped == 1
@@ -680,6 +733,7 @@ def test_giftcard_dry_run_never_taps_or_swipes(config):
     clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
     bot = GiveawayStateMachine(ctrl, vis, config, giftcard_only=True, dry_run=True, clock=clock, sleeper=clock.advance)
     vis.modal_action = ModalAction.ENTER_BUTTON
+    bot.step()
     bot.step()
     bot.step()
     assert bot.state == BotState.SCANNING

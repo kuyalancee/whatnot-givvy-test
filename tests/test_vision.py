@@ -230,6 +230,23 @@ def test_gift_card_depends_on_label_alone(detector: VisionDetector) -> None:
     # Preserve the art and the amount, obscuring only "Whatnot Gift Card".
     frame[round(h * 0.36):round(h * 0.40), round(frame.shape[1] * 0.12):] = 0
     assert not detector.is_gift_card_modal(frame, y)
+    assert not detector.is_gift_card_modal(frame, y, retry=True)
+
+
+@pytest.mark.parametrize("filename,window_width,expected", [
+    ("gift_card_enter_whole_screen.png", 480, True),  # Original OCR lost the dollar sign.
+    ("gift_card_enter_whole_screen.png", 288, True),  # Original OCR read "Whstnat".
+    ("540x960_GiftCard_Entering.png", 225, True),
+    ("enter_giveaway_whole_screen.png", 480, False),
+    ("unfollowed_host_unentered_giveaway.png", 480, False),
+])
+def test_gift_card_retry_on_rescaled_window(detector, filename, window_width, expected):
+    # Window capture scales a rendered BlueStacks child back to the Android resolution.
+    window = cv2.resize(_load_viewport(filename), (window_width, round(window_width * 16 / 9)))
+    frame = cv2.resize(window, (540, 960))
+    modal = detector.detect_enter_modal(frame, allow_full_roi_fallback=False)
+    assert modal.action == ModalAction.ENTER_BUTTON
+    assert detector.is_gift_card_modal(frame, modal.button_center[1], retry=True) is expected
 
 
 @pytest.mark.parametrize("text,expected", [
@@ -249,6 +266,7 @@ def test_gift_card_requires_complete_label(detector, monkeypatch, text, expected
     hits = [([], text, 0.9)] if text else []
     monkeypatch.setattr(detector, "_run_ocr", lambda crop: hits)
     assert detector.is_gift_card_modal(frame, round(frame.shape[0] * 0.30)) is expected
+    assert detector.is_gift_card_modal(frame, round(frame.shape[0] * 0.30), retry=True) is expected
 
 
 def test_banner_ocr_selecting_and_winner(detector: VisionDetector) -> None:

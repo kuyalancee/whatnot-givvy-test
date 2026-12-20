@@ -132,6 +132,7 @@ class GiveawayStateMachine:
         self._last_modal_detect: Optional[ModalDetection] = None
         self._last_banner_detect: Optional[BannerDetection] = None
         self._enter_attempts_on_stream: int = 0
+        self._retry_gift_card_label = False
         self._entry_status = EntryStatus.IDLE
         self._unconfirmed_retries: int = 0
         self._prompt_dismiss_attempts: int = 0
@@ -175,6 +176,7 @@ class GiveawayStateMachine:
             self._last_modal_check_at = 0.0
             self._last_prompt_check_at = 0.0
         elif new_state == BotState.ENTERING:
+            self._retry_gift_card_label = False
             self._last_prompt_check_at = -float("inf")
             self._next_full_modal_check_at = now + 1.5
         elif new_state == BotState.ENTERED_WAITING:
@@ -498,10 +500,10 @@ class GiveawayStateMachine:
         self._transition(BotState.HOPPING, reason)
         self._handle_hopping(frame)
 
-    def _skip_unverified_gift_card(self, frame: np.ndarray) -> None:
+    def _skip_unverified_gift_card(self, frame: np.ndarray, reason: str) -> None:
         self.stats.giftcard_filter_skipped += 1
         self._pending_hop_dead = True
-        self._transition(BotState.HOPPING, "Whatnot Gift Card label not verified -> hopping")
+        self._transition(BotState.HOPPING, f"{reason} -> hopping")
         self._handle_hopping(frame)
 
     def _handle_existing_checkmark(self, frame: np.ndarray, pill: PillDetection) -> None:
@@ -510,7 +512,7 @@ class GiveawayStateMachine:
             if self.vision.has_gift_card_amount(frame, pill):
                 self._begin_giveaway_wait(frame, "Existing checkmark with gift card amount -> waiting")
             else:
-                self._skip_unverified_gift_card(frame)
+                self._skip_unverified_gift_card(frame, "No gift card amount above existing checkmark")
         elif self.state == BotState.ENTERING:
             self.stats.giveaways_entered += 1
             self._begin_giveaway_wait(frame, "Checkmark confirmed")
@@ -532,8 +534,14 @@ class GiveawayStateMachine:
 
         if modal.action == ModalAction.ENTER_BUTTON and modal.button_center is not None:
             bx, by = modal.button_center
-            if self.giftcard_only and not self.vision.is_gift_card_modal(frame, by):
-                self._skip_unverified_gift_card(frame)
+            if self.giftcard_only and not self.vision.is_gift_card_modal(frame, by, retry=self._retry_gift_card_label):
+                if self._retry_gift_card_label:
+                    self._skip_unverified_gift_card(frame, "Whatnot Gift Card label not verified on two frames")
+                else:
+                    # Re-detect both the button and the label on the next capture.
+                    self._retry_gift_card_label = True
+                    self.last_action = "Rechecking Whatnot Gift Card label on a fresh frame"
+                    logger.info(self.last_action)
                 return
             if self.dry_run:
                 self.last_action = f"[DRY-RUN] Would tap Enter button at ({bx}, {by})"
@@ -555,7 +563,7 @@ class GiveawayStateMachine:
         # Modal timeout (~4.5s based on capture time so one slow OCR pass inspects a fresh frame first)
         if timed_out:
             if self.giftcard_only:
-                self._skip_unverified_gift_card(frame)
+                self._skip_unverified_gift_card(frame, "Enter button not found before modal timeout")
                 return
             if not self.dry_run:
                 self._tap_neutral(frame, settle_sec=0.6)

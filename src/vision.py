@@ -448,22 +448,31 @@ class VisionDetector:
         crop = cv2.resize(frame[y1:y2, x1:x2], None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
         return any(re.fullmatch(r"\$\s*\d+(?:\.\d{2})?", text.strip()) for _, text, _ in self._run_ocr(crop))
 
-    def is_gift_card_modal(self, frame: np.ndarray, button_y: int) -> bool:
+    def is_gift_card_modal(self, frame: np.ndarray, button_y: int, *, retry: bool = False) -> bool:
         """Read the Whatnot gift card label just above the current Enter button."""
         h, w = frame.shape[:2]
         x1, y1, x2, _ = roi_to_pixels(self.rois["enter_modal"], w, h)
-        # The artwork height varies. Both layouts put the label on the left above the entry count.
-        top = max(y1, button_y - round(h * 0.15))
-        bottom = button_y - round(h * 0.04)
-        right = min(x2, round(w * 0.65))
+        # Leave more room around the text on retry in case the layout or OCR boxes shifted.
+        above, gap, width = (0.18, 0.035, 0.85) if retry else (0.15, 0.04, 0.65)
+        top = max(y1, button_y - round(h * above))
+        bottom = button_y - round(h * gap)
+        right = min(x2, round(w * width))
         if top >= bottom or x1 >= right:
             return False
-        hits = self._run_ocr(preprocess_for_ocr(frame[top:bottom, x1:right]))
+        crop = frame[top:bottom, x1:right]
+        if retry:
+            # CLAHE can distort small lettering in a rescaled BlueStacks window.
+            scale = min(2.0, 960.0 / max(crop.shape[:2]))
+            ocr_input = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        else:
+            ocr_input = preprocess_for_ocr(crop)
+        hits = self._run_ocr(ocr_input)
         for _, text, _ in hits:
             # RapidOCR reads "$5" as "S5" on some captures and often collapses spaces.
             compact = "".join(text.lower().split())
             if re.fullmatch(r"[$s]\d+(?:\.\d{2})?whatnotgiftcard", compact):
                 return True
+        logger.debug("Gift card label miss at %dx%d (retry=%s): %r", w, h, retry, [t for _, t, _ in hits])
         return False
 
     def detect_enter_modal(

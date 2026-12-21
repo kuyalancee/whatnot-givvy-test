@@ -234,6 +234,24 @@ def test_gift_card_label_over_chat(detector: VisionDetector, size) -> None:
     assert detector.is_gift_card_modal(frame, modal.button_center[1])
 
 
+@pytest.mark.parametrize("top_fraction", [0.141, 0.144])
+def test_gift_card_label_with_dropped_dollar_sign(detector: VisionDetector, top_fraction: float) -> None:
+    desktop = _load_viewport("edge_case_giftcard_flag_2.png")
+    # This screenshot clips the top and left edges of the Android viewport.
+    # Try two nearby alignments since the exact window origin is missing.
+    width = round(desktop.shape[1] * 0.292)
+    height = round(width * 16 / 9)
+    top, left = round(height * top_fraction), round(width * 0.016)
+    visible = desktop[:height - top, :width - left]
+    viewport = cv2.copyMakeBorder(visible, top, 0, left, 0, cv2.BORDER_CONSTANT)
+    frame = cv2.resize(viewport, (540, 960), interpolation=cv2.INTER_LINEAR)
+    modal = detector.detect_enter_modal(frame, allow_full_roi_fallback=False)
+    assert modal.action == ModalAction.ENTER_BUTTON
+    assert modal.button_center is not None
+    assert detector.is_gift_card_modal(frame, modal.button_center[1])
+    assert detector.is_gift_card_modal(frame, modal.button_center[1], retry=True)
+
+
 def test_gift_card_depends_on_label_alone(detector: VisionDetector) -> None:
     frame = _load_viewport("540x960_GiftCard_Entering.png")
     h = frame.shape[0]
@@ -270,6 +288,10 @@ def test_gift_card_retry_on_rescaled_window(detector, filename, window_width, ex
     ("$15 Whatnot Gift Card", True),
     ("$ 25.00 WHATNOT GiftCard", True),
     ("S5WhatnotGiftCard", True),  # RapidOCR can confuse $ with S.
+    ("5WhatnotGiftCard", True),  # Resizing can erase the currency symbol.
+    ("5WhatnotGiftCardorleafs?", False),
+    ("5 Gift Card", False),
+    ("5 Whatnot Gift Card Sleeve", False),
     ("$5", False),
     ("$15 Giveaway", False),
     ("$10 Amazon Gift Card", False),

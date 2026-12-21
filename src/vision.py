@@ -470,9 +470,9 @@ class VisionDetector:
             ocr_input = preprocess_for_ocr(cv2.cvtColor(white, cv2.COLOR_GRAY2BGR))
         hits = self._run_ocr(ocr_input)
         for _, text, _ in hits:
-            # RapidOCR reads "$5" as "S5" on some captures and often collapses spaces.
+            # Rescaling can turn "$5" into "S5" or "5". Keep the amount and full label mandatory.
             compact = "".join(text.lower().split())
-            if re.fullmatch(r"[$s]\d+(?:\.\d{2})?whatnotgiftcard", compact):
+            if re.fullmatch(r"[$s]?\d+(?:\.\d{2})?whatnotgiftcard", compact):
                 return True
         logger.debug("Gift card label miss at %dx%d (retry=%s): %r", w, h, retry, [t for _, t, _ in hits])
         return False

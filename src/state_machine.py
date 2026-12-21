@@ -661,7 +661,8 @@ class GiveawayStateMachine:
         if self._entry_status == EntryStatus.PENDING:
             self._retry_unconfirmed_entry(modal_open=False)
         elif self.mode == RunMode.HOP:
-            self._transition(BotState.HOPPING, "Cycle reset detected -> hopping")
+            reason = "Winner announced" if self._entry_status == EntryStatus.COMPLETED else "Cycle reset detected"
+            self._transition(BotState.HOPPING, f"{reason} -> hopping")
         else:
             self._transition(BotState.SCANNING, "Next giveaway detected -> staying")
 
@@ -688,12 +689,14 @@ class GiveawayStateMachine:
             self._retry_entry_handle = False
             self._known_stream_handle = self.vision.detect_streamer_handle(frame)
 
-        # Slow banner OCR only while the checkmark holds. A raw change restores
-        # the normal cadence even if the debouncer still reports CHECKMARK.
+        # A brief winner banner can cover the checkmark between scheduled reads.
+        # Inspect those frames immediately, even before the pill debouncer catches up.
         banner_interval = 1.5
         if stable_check:
             configured = float(self.beh.get("checkmark_banner_interval_sec", banner_interval))
             banner_interval = max(banner_interval, configured)
+        elif self._entry_status == EntryStatus.CONFIRMED and pill.raw_state == PillState.NONE:
+            banner_interval = 0.0
         if now - self._last_banner_check_at >= banner_interval:
             banner = self._read_banner(frame)
             winner = banner.status == BannerStatus.GIVEAWAY_WINNER and pill.raw_state != PillState.CHECKMARK

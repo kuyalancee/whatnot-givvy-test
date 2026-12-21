@@ -657,10 +657,7 @@ class VisionDetector:
         status = BannerStatus.NONE
         if any(self._is_winner_banner_line(line) for line in lowered_lines):
             status = BannerStatus.GIVEAWAY_WINNER
-        elif any(
-            "selecting winner" in line or "drawing winner" in line
-            for line in lowered_lines
-        ):
+        elif any(re.search(r"\b(?:selecting|drawing)\s*winner\b", line) for line in lowered_lines):
             status = BannerStatus.SELECTING_WINNER
         elif self._is_ended_text(combined):
             status = BannerStatus.STREAM_ENDED
@@ -829,6 +826,10 @@ class VisionDetector:
             return False
         if re.search(r"\b(who|never|haven't|havent|didn't|didnt|anyone|if)\b", line):
             return False
+        # Rescaling can join the heading, duplicate its W, or turn the G into a C.
+        # Only tolerate these readings when the entire OCR line is the heading.
+        if re.fullmatch(r"[gc]iveaway\s*w{1,2}inner", line):
+            return True
         return "giveaway winner" in line or "won the giveaway" in line
 
     @staticmethod

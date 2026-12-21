@@ -308,6 +308,19 @@ def test_gift_card_requires_complete_label(detector, monkeypatch, text, expected
     assert detector.is_gift_card_modal(frame, round(frame.shape[0] * 0.30), retry=True) is expected
 
 
+@pytest.mark.parametrize("filename,window_width,expected", [
+    ("giveaway_winner.png", 250, BannerStatus.GIVEAWAY_WINNER),  # Civeaway Winner
+    ("giveaway_winner.png", 400, BannerStatus.GIVEAWAY_WINNER),  # GiveawaywWinner
+    ("giveaway_winner.png", 440, BannerStatus.GIVEAWAY_WINNER),  # Giveawaywinner
+    ("selecting_winner.png", 430, BannerStatus.SELECTING_WINNER),  # SelectingWinner
+])
+def test_rescaled_winner_headings(detector, filename, window_width, expected):
+    window = cv2.resize(_load_viewport(filename), (window_width, round(window_width * 16 / 9)))
+    frame = cv2.resize(window, (540, 960))
+    banner = detector.detect_banner_status(frame)
+    assert banner.status == expected, banner.ocr_texts
+
+
 def test_banner_ocr_selecting_and_winner(detector: VisionDetector) -> None:
     sel = detector.detect_banner_status(_load_viewport("selecting_winner.png"))
     assert sel.status == BannerStatus.SELECTING_WINNER, f"Got {sel}"
@@ -601,6 +614,8 @@ def test_detect_banner_status_ignores_split_tokens_and_chat_questions(
     chat_hits = [
         ([[60.0, 200.0], [320.0, 200.0], [320.0, 225.0], [60.0, 225.0]], "who won the giveaway?", 0.95),
         ([[60.0, 230.0], [320.0, 230.0], [320.0, 255.0], [60.0, 255.0]], "i never won the giveaway", 0.95),
+        ([], "giveawaywinner?", 0.96),
+        ([], "next giveawaywinner is me", 0.98),
     ]
     monkeypatch.setattr(detector, "_run_ocr", lambda _img: chat_hits)
     assert detector.detect_banner_status(frame).status == BannerStatus.NONE

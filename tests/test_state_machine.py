@@ -351,6 +351,8 @@ def test_same_host_cycle_reset_preserves_mode(config, verify, mode) -> None:
     bot.step()
     bot.step()
     assert bot.state == (BotState.HOPPING if mode == RunMode.HOP else BotState.SCANNING)
+    if mode == RunMode.HOP:
+        assert "Cycle reset detected" in bot.last_action
     assert bot.stats.streams_visited == 1
     assert len(ctrl.taps) == 2
 
@@ -429,6 +431,35 @@ def test_stable_checkmark_slows_banner_ocr_but_still_checks_for_stream_end(waiti
     assert vis.ocr_calls.count("banner") == 3
     assert bot.state == BotState.HOPPING
     assert bot.stats.ended_streams_skipped == 1
+
+
+@pytest.mark.parametrize("blank_first", [False, True])
+def test_brief_winner_while_checkmark_disappears_bypasses_banner_timer(waiting_bot, blank_first):
+    bot, vis, clock = waiting_bot
+    bot.set_mode(RunMode.HOP)
+    vis.raw_pill = PillState.CHECKMARK
+    bot.step()
+    clock.advance(1.0)
+    bot.step()
+    clock.advance(4.0)
+    bot.step()  # Just ran the five-second check with a stable checkmark.
+    assert vis.ocr_calls.count("banner") == 2
+
+    vis.raw_pill = PillState.NONE
+    if blank_first:
+        clock.advance(1.0)
+        bot.step()  # The checkmark disappears before the winner text is drawn.
+    clock.advance(1.0)
+    vis.banner_status = BannerStatus.GIVEAWAY_WINNER
+    snap = bot.step()
+    assert snap.banner.status == BannerStatus.GIVEAWAY_WINNER
+    assert snap.state == BotState.VERIFYING_OUTCOME
+
+    vis.banner_status = BannerStatus.NONE
+    clock.advance(0.25)
+    snap = bot.step()
+    assert snap.state == BotState.HOPPING
+    assert "Winner announced" in snap.last_action
 
 
 @pytest.mark.parametrize("raw", [PillState.NONE, PillState.GIFT])
@@ -1261,6 +1292,8 @@ def test_single_winner_frame_before_checkmark_completes_cycle(config, mode, next
     clock.advance(4.1)
     bot.step()
     assert bot.state == (BotState.HOPPING if mode == RunMode.HOP else BotState.SCANNING)
+    if mode == RunMode.HOP:
+        assert "Winner announced" in bot.last_action
     assert bot.stats.giveaways_entered == 1
     assert len(ctrl.taps) == 2
 

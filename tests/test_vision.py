@@ -133,34 +133,14 @@ def test_expeditionbreaks_checkmark_over_bright_cards(detector: VisionDetector) 
     assert detector.detect_pill(frame).confirmed_state == PillState.CHECKMARK
 
 
-@pytest.mark.parametrize("filename,has_amount", [
-    ("gift_card_entered_whole_screen.png", True),
-    ("540x960_GiftCard_Entered.png", True),
-    ("entered_whole_screen.png", False),
-    ("expeditionbreaks_checkmark_crop.png", False),
-])
-def test_gift_card_amount_above_checkmark(detector, filename, has_amount):
-    frame = _window_crop(filename) if filename.endswith("_crop.png") else _load_viewport(filename)
-    pill = detector.detect_pill(frame, use_debouncer=False)
-    assert pill.raw_state == PillState.CHECKMARK
-    assert detector.has_gift_card_amount(frame, pill) is has_amount
-
-
-@pytest.mark.parametrize("text,expected", [
-    ("$15", True), ("$ 25.00", True), ("165", False), ("Bid $5", False), ("$5 off", False),
-])
-def test_checked_pill_requires_a_standalone_amount(detector, monkeypatch, text, expected):
-    frame = _load_viewport("540x960_GiftCard_Entered.png")
-    pill = detector.detect_pill(frame, use_debouncer=False)
-    monkeypatch.setattr(detector, "_run_ocr", lambda crop: [([], text, 0.9)])
-    assert detector.has_gift_card_amount(frame, pill) is expected
-
-
-def test_gift_card_amount_cannot_authorize_a_new_entry(detector):
-    frame = _load_viewport("gift_card_unentered_whole_screen.png")
-    pill = detector.detect_pill(frame, use_debouncer=False)
-    assert pill.raw_state == PillState.GIFT
-    assert not detector.has_gift_card_amount(frame, pill)
+@pytest.mark.parametrize("size", [None, (540, 960)])
+def test_checkmark_when_notification_covers_amount(detector: VisionDetector, size) -> None:
+    frame = _load_viewport("edge_case_giftcard_flag_3.png")
+    if size:
+        frame = cv2.resize(frame, size, interpolation=cv2.INTER_LINEAR)
+    detector.debouncer.reset()
+    assert detector.detect_pill(frame).confirmed_state == PillState.NONE
+    assert detector.detect_pill(frame).confirmed_state == PillState.CHECKMARK
 
 
 def test_gift_over_bright_cards_and_lookalike(detector: VisionDetector) -> None:

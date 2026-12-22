@@ -261,7 +261,7 @@ class GiveawayStateMachine:
             return
 
         if pill.confirmed_state == PillState.CHECKMARK:
-            self._handle_existing_checkmark(frame, pill)
+            self._begin_giveaway_wait(frame, "Checkmark already active -> waiting")
             return
 
         if pill.confirmed_state == PillState.GIFT and pill.gift_center is not None:
@@ -506,22 +506,12 @@ class GiveawayStateMachine:
         self._transition(BotState.HOPPING, f"{reason} -> hopping")
         self._handle_hopping(frame)
 
-    def _handle_existing_checkmark(self, frame: np.ndarray, pill: PillDetection) -> None:
-        if self.giftcard_only:
-            # An existing entry has no Enter modal. The amount can only resume waiting.
-            if self.vision.has_gift_card_amount(frame, pill):
-                self._begin_giveaway_wait(frame, "Existing checkmark with gift card amount -> waiting")
-            else:
-                self._skip_unverified_gift_card(frame, "No gift card amount above existing checkmark")
-        elif self.state == BotState.ENTERING:
-            self.stats.giveaways_entered += 1
-            self._begin_giveaway_wait(frame, "Checkmark confirmed")
-        else:
-            self._begin_giveaway_wait(frame, "Checkmark already active -> waiting")
-
     def _handle_entering(self, frame: np.ndarray, pill: PillDetection, state_elapsed: float = 0.0) -> None:
         if pill.confirmed_state == PillState.CHECKMARK:
-            self._handle_existing_checkmark(frame, pill)
+            # A checkmark before the Enter tap doesn't establish a new gift card entry.
+            if not self.giftcard_only:
+                self.stats.giveaways_entered += 1
+            self._begin_giveaway_wait(frame, "Checkmark confirmed -> waiting")
             return
 
         # Check the capsule on every frame. Always try the full region before giving up.

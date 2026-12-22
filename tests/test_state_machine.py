@@ -68,7 +68,6 @@ class StubVision:
         self.raw_pill = PillState.NONE
         self.modal_action = ModalAction.NONE
         self.is_gift_card_modal = Mock(return_value=False)
-        self.has_gift_card_amount = Mock(return_value=False)
         self.another_time_center: Optional[Tuple[int, int]] = None
         self.poll_close_center: Optional[Tuple[int, int]] = None
         self.banner_status = BannerStatus.NONE
@@ -635,7 +634,6 @@ def test_giftcard_filter_checks_before_enter(config, mode, is_card):
         bot.step()
         assert bot.state == BotState.ENTERED_WAITING
         vis.is_gift_card_modal.assert_called_once()
-        vis.has_gift_card_amount.assert_not_called()
     else:
         assert ctrl.taps == [(480, 140)]
         assert len(ctrl.swipes) == 1
@@ -703,8 +701,7 @@ def test_giftcard_rechecks_open_modal_on_retry(config):
 
 
 @pytest.mark.parametrize("open_pill", [True, False])
-@pytest.mark.parametrize("has_amount", [True, False])
-def test_giftcard_resumes_only_existing_checkmarks_with_amounts(config, open_pill, has_amount):
+def test_giftcard_resumes_confirmed_checkmark_with_amount_hidden(config, open_pill):
     clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
     bot = GiveawayStateMachine(ctrl, vis, config, giftcard_only=True, clock=clock, sleeper=clock.advance)
     if open_pill:
@@ -712,34 +709,57 @@ def test_giftcard_resumes_only_existing_checkmarks_with_amounts(config, open_pil
         bot.step()
         bot.step()
     vis.raw_pill = PillState.CHECKMARK
-    vis.has_gift_card_amount.return_value = has_amount
     bot.step()
-    vis.has_gift_card_amount.assert_not_called()  # Wait for a stable checkmark.
+    assert bot.state == (BotState.ENTERING if open_pill else BotState.SCANNING)
     bot.step()
-    if has_amount:
-        assert bot.state == BotState.ENTERED_WAITING
-        clock.advance(2.0)
-        bot.step()
-        bot.step()
-        assert bot.state == BotState.ENTERED_WAITING
-    else:
-        assert bot.state == BotState.SCANNING
-    vis.has_gift_card_amount.assert_called_once()
+    assert bot.state == BotState.ENTERED_WAITING
+    clock.advance(2.0)
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERED_WAITING
     vis.is_gift_card_modal.assert_not_called()
-    assert len(ctrl.swipes) == int(not has_amount)
+    assert not ctrl.swipes and not ctrl.backs
     assert len(ctrl.taps) == int(open_pill)
     assert bot.stats.giveaways_entered == 0
-    assert bot.stats.giftcard_filter_skipped == int(not has_amount)
+    assert bot.stats.giftcard_filter_skipped == 0
 
 
-def test_default_mode_resumes_checkmark_without_amount_ocr(config):
+def test_resumed_checkmark_does_not_bypass_next_giftcard_filter(config):
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(
+        ctrl, vis, config, mode=RunMode.STAY, giftcard_only=True, clock=clock, sleeper=clock.advance
+    )
+    vis.raw_pill = PillState.CHECKMARK
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERED_WAITING
+    clock.advance(4.0)
+    vis.raw_pill = PillState.GIFT
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.SCANNING
+    bot.step()
+    bot.step()
+    assert bot.state == BotState.ENTERING
+    vis.raw_pill = PillState.NONE
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    bot.step()
+    bot.step()
+    assert vis.is_gift_card_modal.call_count == 2
+    assert ctrl.taps == [(480, 140)]
+    assert len(ctrl.swipes) == 1
+    assert bot.stats.giveaways_entered == 0
+    assert bot.stats.giftcard_filter_skipped == 1
+
+
+def test_default_mode_resumes_existing_checkmark(config):
     clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
     bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=clock.advance)
     vis.raw_pill = PillState.CHECKMARK
     bot.step()
     bot.step()
     assert bot.state == BotState.ENTERED_WAITING
-    vis.has_gift_card_amount.assert_not_called()
+    vis.is_gift_card_modal.assert_not_called()
     assert not ctrl.taps and not ctrl.swipes
 
 

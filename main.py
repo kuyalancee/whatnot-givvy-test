@@ -192,7 +192,8 @@ def main() -> int:
     parser.add_argument("--mode", choices=["stay", "hop"], default=None, help="Initial mode (default from config.yaml)")
     parser.add_argument(
         "--giftcard", action="store_true",
-        help="Only enter giveaways labeled '$X Whatnot Gift Card'. Hop past others even in stay mode.",
+        help="Only enter giveaways labeled '$X Whatnot Gift Card'. Hop past others even in stay mode. "
+             "Wait on any existing checkmark.",
     )
     parser.add_argument("--debug", action="store_true", help="Show live OpenCV debug overlay window")
     parser.add_argument(

@@ -433,21 +433,6 @@ class VisionDetector:
             return center
         return None
 
-    def has_gift_card_amount(self, frame: np.ndarray, pill: PillDetection) -> bool:
-        """Check for the standalone dollar amount shown above an existing checkmark."""
-        if pill.raw_state != PillState.CHECKMARK or pill.check_center is None:
-            return False
-        h, w = frame.shape[:2]
-        x, y = pill.check_center
-        # Anchor to the checkmark across both layouts and exclude the stream header.
-        x1, y1, x2, y2 = roi_to_pixels([x / w - 0.08, y / h - 0.09, 0.20, 0.07], w, h)
-        y1 = max(y1, pill.roi_box[1])
-        if y1 >= y2:
-            return False
-        scale = min(2.0, 2.0 * self.ref_viewport_width / w)
-        crop = cv2.resize(frame[y1:y2, x1:x2], None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        return any(re.fullmatch(r"\$\s*\d+(?:\.\d{2})?", text.strip()) for _, text, _ in self._run_ocr(crop))
-
     def is_gift_card_modal(self, frame: np.ndarray, button_y: int, *, retry: bool = False) -> bool:
         """Read the Whatnot gift card label just above the current Enter button."""
         h, w = frame.shape[:2]
@@ -470,9 +455,9 @@ class VisionDetector:
             ocr_input = preprocess_for_ocr(cv2.cvtColor(white, cv2.COLOR_GRAY2BGR))
         hits = self._run_ocr(ocr_input)
         for _, text, _ in hits:
-            # RapidOCR reads "$5" as "S5" on some captures and often collapses spaces.
+            # Rescaling can turn "$5" into "S5" or "5". Keep the amount and full label mandatory.
             compact = "".join(text.lower().split())
-            if re.fullmatch(r"[$s]\d+(?:\.\d{2})?whatnotgiftcard", compact):
+            if re.fullmatch(r"[$s]?\d+(?:\.\d{2})?whatnotgiftcard", compact):
                 return True
         logger.debug("Gift card label miss at %dx%d (retry=%s): %r", w, h, retry, [t for _, t, _ in hits])
         return False
@@ -657,10 +642,7 @@ class VisionDetector:
         status = BannerStatus.NONE
         if any(self._is_winner_banner_line(line) for line in lowered_lines):
             status = BannerStatus.GIVEAWAY_WINNER
-        elif any(
-            "selecting winner" in line or "drawing winner" in line
-            for line in lowered_lines
-        ):
+        elif any(re.search(r"\b(?:selecting|drawing)\s*winner\b", line) for line in lowered_lines):
             status = BannerStatus.SELECTING_WINNER
         elif self._is_ended_text(combined):
             status = BannerStatus.STREAM_ENDED
@@ -829,6 +811,10 @@ class VisionDetector:
             return False
         if re.search(r"\b(who|never|haven't|havent|didn't|didnt|anyone|if)\b", line):
             return False
+        # Rescaling can join the heading, duplicate its W, or turn the G into a C.
+        # Only tolerate these readings when the entire OCR line is the heading.
+        if re.fullmatch(r"[gc]iveaway\s*w{1,2}inner", line):
+            return True
         return "giveaway winner" in line or "won the giveaway" in line
 
     @staticmethod

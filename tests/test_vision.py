@@ -133,34 +133,14 @@ def test_expeditionbreaks_checkmark_over_bright_cards(detector: VisionDetector) 
     assert detector.detect_pill(frame).confirmed_state == PillState.CHECKMARK
 
 
-@pytest.mark.parametrize("filename,has_amount", [
-    ("gift_card_entered_whole_screen.png", True),
-    ("540x960_GiftCard_Entered.png", True),
-    ("entered_whole_screen.png", False),
-    ("expeditionbreaks_checkmark_crop.png", False),
-])
-def test_gift_card_amount_above_checkmark(detector, filename, has_amount):
-    frame = _window_crop(filename) if filename.endswith("_crop.png") else _load_viewport(filename)
-    pill = detector.detect_pill(frame, use_debouncer=False)
-    assert pill.raw_state == PillState.CHECKMARK
-    assert detector.has_gift_card_amount(frame, pill) is has_amount
-
-
-@pytest.mark.parametrize("text,expected", [
-    ("$15", True), ("$ 25.00", True), ("165", False), ("Bid $5", False), ("$5 off", False),
-])
-def test_checked_pill_requires_a_standalone_amount(detector, monkeypatch, text, expected):
-    frame = _load_viewport("540x960_GiftCard_Entered.png")
-    pill = detector.detect_pill(frame, use_debouncer=False)
-    monkeypatch.setattr(detector, "_run_ocr", lambda crop: [([], text, 0.9)])
-    assert detector.has_gift_card_amount(frame, pill) is expected
-
-
-def test_gift_card_amount_cannot_authorize_a_new_entry(detector):
-    frame = _load_viewport("gift_card_unentered_whole_screen.png")
-    pill = detector.detect_pill(frame, use_debouncer=False)
-    assert pill.raw_state == PillState.GIFT
-    assert not detector.has_gift_card_amount(frame, pill)
+@pytest.mark.parametrize("size", [None, (540, 960)])
+def test_checkmark_when_notification_covers_amount(detector: VisionDetector, size) -> None:
+    frame = _load_viewport("edge_case_giftcard_flag_3.png")
+    if size:
+        frame = cv2.resize(frame, size, interpolation=cv2.INTER_LINEAR)
+    detector.debouncer.reset()
+    assert detector.detect_pill(frame).confirmed_state == PillState.NONE
+    assert detector.detect_pill(frame).confirmed_state == PillState.CHECKMARK
 
 
 def test_gift_over_bright_cards_and_lookalike(detector: VisionDetector) -> None:
@@ -234,6 +214,24 @@ def test_gift_card_label_over_chat(detector: VisionDetector, size) -> None:
     assert detector.is_gift_card_modal(frame, modal.button_center[1])
 
 
+@pytest.mark.parametrize("top_fraction", [0.141, 0.144])
+def test_gift_card_label_with_dropped_dollar_sign(detector: VisionDetector, top_fraction: float) -> None:
+    desktop = _load_viewport("edge_case_giftcard_flag_2.png")
+    # This screenshot clips the top and left edges of the Android viewport.
+    # Try two nearby alignments since the exact window origin is missing.
+    width = round(desktop.shape[1] * 0.292)
+    height = round(width * 16 / 9)
+    top, left = round(height * top_fraction), round(width * 0.016)
+    visible = desktop[:height - top, :width - left]
+    viewport = cv2.copyMakeBorder(visible, top, 0, left, 0, cv2.BORDER_CONSTANT)
+    frame = cv2.resize(viewport, (540, 960), interpolation=cv2.INTER_LINEAR)
+    modal = detector.detect_enter_modal(frame, allow_full_roi_fallback=False)
+    assert modal.action == ModalAction.ENTER_BUTTON
+    assert modal.button_center is not None
+    assert detector.is_gift_card_modal(frame, modal.button_center[1])
+    assert detector.is_gift_card_modal(frame, modal.button_center[1], retry=True)
+
+
 def test_gift_card_depends_on_label_alone(detector: VisionDetector) -> None:
     frame = _load_viewport("540x960_GiftCard_Entering.png")
     h = frame.shape[0]
@@ -270,6 +268,10 @@ def test_gift_card_retry_on_rescaled_window(detector, filename, window_width, ex
     ("$15 Whatnot Gift Card", True),
     ("$ 25.00 WHATNOT GiftCard", True),
     ("S5WhatnotGiftCard", True),  # RapidOCR can confuse $ with S.
+    ("5WhatnotGiftCard", True),  # Resizing can erase the currency symbol.
+    ("5WhatnotGiftCardorleafs?", False),
+    ("5 Gift Card", False),
+    ("5 Whatnot Gift Card Sleeve", False),
     ("$5", False),
     ("$15 Giveaway", False),
     ("$10 Amazon Gift Card", False),
@@ -284,6 +286,19 @@ def test_gift_card_requires_complete_label(detector, monkeypatch, text, expected
     monkeypatch.setattr(detector, "_run_ocr", lambda crop: hits)
     assert detector.is_gift_card_modal(frame, round(frame.shape[0] * 0.30)) is expected
     assert detector.is_gift_card_modal(frame, round(frame.shape[0] * 0.30), retry=True) is expected
+
+
+@pytest.mark.parametrize("filename,window_width,expected", [
+    ("giveaway_winner.png", 250, BannerStatus.GIVEAWAY_WINNER),  # Civeaway Winner
+    ("giveaway_winner.png", 400, BannerStatus.GIVEAWAY_WINNER),  # GiveawaywWinner
+    ("giveaway_winner.png", 440, BannerStatus.GIVEAWAY_WINNER),  # Giveawaywinner
+    ("selecting_winner.png", 430, BannerStatus.SELECTING_WINNER),  # SelectingWinner
+])
+def test_rescaled_winner_headings(detector, filename, window_width, expected):
+    window = cv2.resize(_load_viewport(filename), (window_width, round(window_width * 16 / 9)))
+    frame = cv2.resize(window, (540, 960))
+    banner = detector.detect_banner_status(frame)
+    assert banner.status == expected, banner.ocr_texts
 
 
 def test_banner_ocr_selecting_and_winner(detector: VisionDetector) -> None:
@@ -579,6 +594,8 @@ def test_detect_banner_status_ignores_split_tokens_and_chat_questions(
     chat_hits = [
         ([[60.0, 200.0], [320.0, 200.0], [320.0, 225.0], [60.0, 225.0]], "who won the giveaway?", 0.95),
         ([[60.0, 230.0], [320.0, 230.0], [320.0, 255.0], [60.0, 255.0]], "i never won the giveaway", 0.95),
+        ([], "giveawaywinner?", 0.96),
+        ([], "next giveawaywinner is me", 0.98),
     ]
     monkeypatch.setattr(detector, "_run_ocr", lambda _img: chat_hits)
     assert detector.detect_banner_status(frame).status == BannerStatus.NONE

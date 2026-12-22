@@ -261,7 +261,7 @@ class GiveawayStateMachine:
             return
 
         if pill.confirmed_state == PillState.CHECKMARK:
-            self._handle_existing_checkmark(frame, pill)
+            self._begin_giveaway_wait(frame, "Checkmark already active -> waiting")
             return
 
         if pill.confirmed_state == PillState.GIFT and pill.gift_center is not None:
@@ -506,22 +506,12 @@ class GiveawayStateMachine:
         self._transition(BotState.HOPPING, f"{reason} -> hopping")
         self._handle_hopping(frame)
 
-    def _handle_existing_checkmark(self, frame: np.ndarray, pill: PillDetection) -> None:
-        if self.giftcard_only:
-            # An existing entry has no Enter modal. The amount can only resume waiting.
-            if self.vision.has_gift_card_amount(frame, pill):
-                self._begin_giveaway_wait(frame, "Existing checkmark with gift card amount -> waiting")
-            else:
-                self._skip_unverified_gift_card(frame, "No gift card amount above existing checkmark")
-        elif self.state == BotState.ENTERING:
-            self.stats.giveaways_entered += 1
-            self._begin_giveaway_wait(frame, "Checkmark confirmed")
-        else:
-            self._begin_giveaway_wait(frame, "Checkmark already active -> waiting")
-
     def _handle_entering(self, frame: np.ndarray, pill: PillDetection, state_elapsed: float = 0.0) -> None:
         if pill.confirmed_state == PillState.CHECKMARK:
-            self._handle_existing_checkmark(frame, pill)
+            # A checkmark before the Enter tap doesn't establish a new gift card entry.
+            if not self.giftcard_only:
+                self.stats.giveaways_entered += 1
+            self._begin_giveaway_wait(frame, "Checkmark confirmed -> waiting")
             return
 
         # Check the capsule on every frame. Always try the full region before giving up.
@@ -661,7 +651,8 @@ class GiveawayStateMachine:
         if self._entry_status == EntryStatus.PENDING:
             self._retry_unconfirmed_entry(modal_open=False)
         elif self.mode == RunMode.HOP:
-            self._transition(BotState.HOPPING, "Cycle reset detected -> hopping")
+            reason = "Winner announced" if self._entry_status == EntryStatus.COMPLETED else "Cycle reset detected"
+            self._transition(BotState.HOPPING, f"{reason} -> hopping")
         else:
             self._transition(BotState.SCANNING, "Next giveaway detected -> staying")
 
@@ -688,12 +679,14 @@ class GiveawayStateMachine:
             self._retry_entry_handle = False
             self._known_stream_handle = self.vision.detect_streamer_handle(frame)
 
-        # Slow banner OCR only while the checkmark holds. A raw change restores
-        # the normal cadence even if the debouncer still reports CHECKMARK.
+        # A brief winner banner can cover the checkmark between scheduled reads.
+        # Inspect those frames immediately, even before the pill debouncer catches up.
         banner_interval = 1.5
         if stable_check:
             configured = float(self.beh.get("checkmark_banner_interval_sec", banner_interval))
             banner_interval = max(banner_interval, configured)
+        elif self._entry_status == EntryStatus.CONFIRMED and pill.raw_state == PillState.NONE:
+            banner_interval = 0.0
         if now - self._last_banner_check_at >= banner_interval:
             banner = self._read_banner(frame)
             winner = banner.status == BannerStatus.GIVEAWAY_WINNER and pill.raw_state != PillState.CHECKMARK

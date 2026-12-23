@@ -343,16 +343,30 @@ def test_manual_swipe_after_entry_scans_and_enters_new_stream(config, verify, bl
 
 @pytest.mark.parametrize("verify", [False, True])
 @pytest.mark.parametrize("mode", [RunMode.HOP, RunMode.STAY])
-def test_same_host_cycle_reset_preserves_mode(config, verify, mode) -> None:
+def test_same_host_cycle_reset_preserves_mode(config, verify, mode, caplog) -> None:
     bot, ctrl, vis = _enter_then_see_new_gift(config, verify=verify, mode=mode)
-    vis.streamer_handle = "card_corner_"  # Minor OCR variation on the same host.
+    reads = []
+
+    def read_handle(frame):
+        reads.append(len(ctrl.swipes))
+        return "other_store" if ctrl.swipes else "card_corner_"  # Minor OCR variation.
+
+    vis.detect_streamer_handle = read_handle
     vis.header_diff = 40.0  # Video motion alone is not evidence of a manual swipe.
     bot.step()
-    bot.step()
-    assert bot.state == (BotState.HOPPING if mode == RunMode.HOP else BotState.SCANNING)
+    assert not ctrl.swipes
+    with caplog.at_level("INFO"):
+        bot.step()
+    assert bot.state == BotState.SCANNING
     if mode == RunMode.HOP:
-        assert "Cycle reset detected" in bot.last_action
-    assert bot.stats.streams_visited == 1
+        assert "Cycle reset detected" in caplog.text
+        assert reads == [0, 1]  # One host check before the swipe, one after.
+        assert len(ctrl.swipes) == 1
+        assert bot.stats.streams_visited == 2
+    else:
+        assert reads == [0]
+        assert not ctrl.swipes
+        assert bot.stats.streams_visited == 1
     assert len(ctrl.taps) == 2
 
 
@@ -390,8 +404,8 @@ def test_cycle_reset_retries_unreadable_destination_once(config, retry_handle) -
     assert bot.state == BotState.VERIFYING_OUTCOME
     vis.streamer_handle = retry_handle
     bot.step()
-    assert bot.state == (BotState.SCANNING if retry_handle else BotState.HOPPING)
-    assert not ctrl.swipes
+    assert bot.state == BotState.SCANNING
+    assert len(ctrl.swipes) == (0 if retry_handle else 1)
 
 
 def test_unreadable_modal_handle_can_be_recovered_from_checkmark(config) -> None:
@@ -433,7 +447,7 @@ def test_stable_checkmark_slows_banner_ocr_but_still_checks_for_stream_end(waiti
 
 
 @pytest.mark.parametrize("blank_first", [False, True])
-def test_brief_winner_while_checkmark_disappears_bypasses_banner_timer(waiting_bot, blank_first):
+def test_brief_winner_while_checkmark_disappears_bypasses_banner_timer(waiting_bot, blank_first, caplog):
     bot, vis, clock = waiting_bot
     bot.set_mode(RunMode.HOP)
     vis.raw_pill = PillState.CHECKMARK
@@ -456,9 +470,11 @@ def test_brief_winner_while_checkmark_disappears_bypasses_banner_timer(waiting_b
 
     vis.banner_status = BannerStatus.NONE
     clock.advance(0.25)
-    snap = bot.step()
-    assert snap.state == BotState.HOPPING
-    assert "Winner announced" in snap.last_action
+    with caplog.at_level("INFO"):
+        snap = bot.step()
+    assert snap.state == BotState.SCANNING
+    assert "Winner announced" in caplog.text
+    assert len(bot.controller.swipes) == 1
 
 
 @pytest.mark.parametrize("raw", [PillState.NONE, PillState.GIFT])
@@ -483,7 +499,8 @@ def test_checkmark_loss_restores_normal_banner_interval_before_debounce(waiting_
     vis.banner_status = BannerStatus.GIVEAWAY_WINNER
     clock.advance(0.25)
     bot.step()
-    assert bot.state == BotState.HOPPING
+    assert bot.state == BotState.SCANNING
+    assert len(bot.controller.swipes) == 1
     assert vis.ocr_calls.count("banner") == 3
 
 
@@ -539,7 +556,8 @@ def test_selecting_winner_grace_window_stay_vs_hop(config: dict) -> None:
     bot.step()
     assert bot.state == BotState.VERIFYING_OUTCOME
     bot.step()
-    assert bot.state == BotState.HOPPING
+    assert bot.state == BotState.SCANNING
+    assert len(ctrl.swipes) == 1
 
 
 def test_verifying_outcome_does_not_bounce_back_on_stale_checkmark_debouncer(config: dict) -> None:
@@ -572,8 +590,9 @@ def test_verifying_outcome_does_not_bounce_back_on_stale_checkmark_debouncer(con
     vis.banner_diff = 20.0
     vis.banner_status = BannerStatus.GIVEAWAY_WINNER
     bot.step()
-    assert bot.state == BotState.HOPPING
-    assert len(ctrl.swipes) == 0  # HOPPING executes on next tick or immediately
+    assert bot.state == BotState.SCANNING
+    assert len(ctrl.swipes) == 1
+    vis.banner_status = BannerStatus.NONE
     bot.step()
     assert len(ctrl.swipes) == 1
 
@@ -1298,8 +1317,9 @@ def test_entering_timeout_tap_avoids_chat_zone(config: dict) -> None:
 
 @pytest.mark.parametrize("mode", [RunMode.HOP, RunMode.STAY])
 @pytest.mark.parametrize("next_pill", [PillState.GIFT, PillState.NONE])
-def test_single_winner_frame_before_checkmark_completes_cycle(config, mode, next_pill):
+def test_single_winner_frame_before_checkmark_completes_cycle(config, mode, next_pill, caplog):
     bot, ctrl, vis, clock = _tap_enter_without_checkmark(config, mode=mode)
+    vis.detect_streamer_handle = lambda frame: "other_store" if ctrl.swipes else "card_corner"
     vis.banner_status = BannerStatus.GIVEAWAY_WINNER
     clock.advance(2.1)
     bot.step()
@@ -1310,10 +1330,14 @@ def test_single_winner_frame_before_checkmark_completes_cycle(config, mode, next
         bot.step()  # Wait for the second frame before acting on a possible manual swipe.
         assert bot.state == BotState.VERIFYING_OUTCOME
     clock.advance(4.1)
-    bot.step()
-    assert bot.state == (BotState.HOPPING if mode == RunMode.HOP else BotState.SCANNING)
+    with caplog.at_level("INFO"):
+        bot.step()
+    assert bot.state == BotState.SCANNING
     if mode == RunMode.HOP:
-        assert "Winner announced" in bot.last_action
+        assert "Winner announced" in caplog.text
+        assert len(ctrl.swipes) == 1
+    else:
+        assert not ctrl.swipes
     assert bot.stats.giveaways_entered == 1
     assert len(ctrl.taps) == 2
 
@@ -1348,8 +1372,36 @@ def test_stream_end_keeps_only_settled_entries(config, confirmed):
     assert bot.stats.giveaways_entered == int(confirmed)
 
 
+@pytest.mark.parametrize("timeout", [False, True])
+def test_outcome_swipes_on_deciding_frame_without_rereading_entry_host(config, timeout):
+    bot, ctrl, vis, clock = _tap_enter_without_checkmark(config)
+    clock.advance(2.1)
+    bot.step()
+    assert bot.state == BotState.VERIFYING_OUTCOME
+    vis.ocr_clock = clock
+    vis.ocr_cost_sec = 1.0
+    vis.ocr_calls.clear()
+    vis.banner_status = BannerStatus.SELECTING_WINNER if timeout else BannerStatus.GIVEAWAY_WINNER
+    clock.advance(20.1 if timeout else 0.25)
+    start = clock()
+    swipe = ctrl.swipe
+
+    def swipe_to_next(*args, **kwargs):
+        assert vis.ocr_calls == ["banner"]
+        assert clock() - start == pytest.approx(1.0)
+        swipe(*args, **kwargs)
+        vis.streamer_handle = "other_store"
+
+    ctrl.swipe = swipe_to_next
+    bot.step()
+    assert len(ctrl.swipes) == 1
+    assert vis.ocr_calls.count("handle") == 1  # Destination still verified.
+    assert bot.state == BotState.SCANNING
+
+
 def test_verification_reuses_unchanged_banner_until_change_or_refresh(config):
     bot, ctrl, vis, clock = _tap_enter_without_checkmark(config)
+    vis.detect_streamer_handle = lambda frame: "other_store" if ctrl.swipes else "card_corner"
     clock.advance(2.1)
     bot.step()
     assert bot.state == BotState.VERIFYING_OUTCOME
@@ -1364,7 +1416,8 @@ def test_verification_reuses_unchanged_banner_until_change_or_refresh(config):
     vis.banner_diff = 12.0
     clock.advance(0.25)
     bot.step()
-    assert bot.state == BotState.HOPPING
+    assert bot.state == BotState.SCANNING
+    assert len(ctrl.swipes) == 1
     assert vis.ocr_calls.count("banner") == 4
 
 
@@ -1453,7 +1506,8 @@ def test_verifying_outcome_pending_checkmark_respects_bounded_timeout(config: di
     vis.raw_pill = PillState.CHECKMARK
     vis.debouncer.update(PillState.NONE)  # Force raw CHECKMARK without 2-frame confirmation
     bot.step()
-    assert bot.state == BotState.HOPPING
+    assert bot.state == BotState.SCANNING
+    assert len(ctrl.swipes) == 1
 
 
 def test_active_checkmark_prevents_false_winner_announced_hop(config: dict) -> None:

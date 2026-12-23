@@ -301,6 +301,47 @@ def test_rescaled_winner_headings(detector, filename, window_width, expected):
     assert banner.status == expected, banner.ocr_texts
 
 
+@pytest.mark.parametrize("filename,expected", [
+    ("540x960_holiday_banner_selecting_chat_merge.png", BannerStatus.SELECTING_WINNER),
+    ("540x960_holiday_banner_selecting_chat_merge_2.png", BannerStatus.SELECTING_WINNER),
+    ("540x960_holiday_banner_selecting_clean.png", BannerStatus.SELECTING_WINNER),
+    ("540x960_holiday_banner_winner.png", BannerStatus.GIVEAWAY_WINNER),
+    ("540x960_holiday_banner_winner_2.png", BannerStatus.GIVEAWAY_WINNER),
+    ("540x960_holiday_banner_winner_confetti_split.png", BannerStatus.GIVEAWAY_WINNER),
+    ("540x960_winner_card_text_negative.png", BannerStatus.NONE),
+])
+def test_promo_shifted_banner(detector, filename, expected):
+    frame = _load_viewport(filename)
+    pill = detector.detect_pill(frame, use_debouncer=False)
+    assert pill.raw_state == (PillState.GIFT if expected == BannerStatus.NONE else PillState.NONE)
+    banner = detector.detect_banner_status(frame)
+    assert banner.status == expected, banner.ocr_texts
+
+
+def test_banner_diff_ignores_chat_but_detects_shifted_winner(detector):
+    selecting = _load_viewport("540x960_holiday_banner_selecting_clean.png")
+    chat_changed = _load_viewport("540x960_holiday_banner_selecting_chat_merge_2.png")
+    winner = _load_viewport("540x960_holiday_banner_winner_2.png")
+    threshold = detector.cfg["vision"]["stale_diff_threshold"]
+    assert detector.roi_diff(selecting, chat_changed, "banner") < threshold
+    assert detector.roi_diff(chat_changed, winner, "banner") >= threshold
+
+
+@pytest.mark.parametrize("x,y,expected", [
+    (235, 100, BannerStatus.GIVEAWAY_WINNER),
+    (235, 150, BannerStatus.NONE),  # Next row
+    (480, 100, BannerStatus.NONE),  # Distant column
+    (20, 100, BannerStatus.NONE),   # Reversed words
+])
+def test_split_winner_requires_adjacent_boxes(detector, monkeypatch, x, y, expected):
+    hits = [
+        ([[100, 100], [200, 100], [200, 130], [100, 130]], "Giveaw", 0.86),
+        ([[x, y], [x + 95, y], [x + 95, y + 30], [x, y + 30]], "Winner", 0.80),
+    ]
+    monkeypatch.setattr(detector, "_run_ocr", lambda _: hits)
+    assert detector.detect_banner_status(_load_viewport("no_giveaways_running.png")).status == expected
+
+
 def test_banner_ocr_selecting_and_winner(detector: VisionDetector) -> None:
     sel = detector.detect_banner_status(_load_viewport("selecting_winner.png"))
     assert sel.status == BannerStatus.SELECTING_WINNER, f"Got {sel}"
@@ -596,6 +637,8 @@ def test_detect_banner_status_ignores_split_tokens_and_chat_questions(
         ([[60.0, 230.0], [320.0, 230.0], [320.0, 255.0], [60.0, 255.0]], "i never won the giveaway", 0.95),
         ([], "giveawaywinner?", 0.96),
         ([], "next giveawaywinner is me", 0.98),
+        ([], "who is selecting winner?", 0.96),
+        ([], "KoolaidmSelecting Winner?", 0.94),
     ]
     monkeypatch.setattr(detector, "_run_ocr", lambda _img: chat_hits)
     assert detector.detect_banner_status(frame).status == BannerStatus.NONE

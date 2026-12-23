@@ -640,9 +640,10 @@ class VisionDetector:
         combined = " ".join(lowered_lines)
 
         status = BannerStatus.NONE
-        if any(self._is_winner_banner_line(line) for line in lowered_lines):
+        if any(self._is_winner_banner_line(line) for line in lowered_lines) or self._has_split_winner_heading(hits):
             status = BannerStatus.GIVEAWAY_WINNER
-        elif any(re.search(r"\b(?:selecting|drawing)\s*winner\b", line) for line in lowered_lines):
+        elif any(re.fullmatch(r"[\w.@]*(?:selecting|drawing)\s*winner[!.]?", line) for line in lowered_lines):
+            # A chat handle can merge into the heading. Exclude sentences and questions.
             status = BannerStatus.SELECTING_WINNER
         elif self._is_ended_text(combined):
             status = BannerStatus.STREAM_ENDED
@@ -773,13 +774,21 @@ class VisionDetector:
         return False
 
     def roi_diff(self, frame_a: np.ndarray, frame_b: np.ndarray, roi_name: str) -> float:
-        """Mean absolute grayscale difference inside a named ROI."""
+        """Measure motion using white heading text for banners and grayscale elsewhere."""
         if frame_a.shape != frame_b.shape:
             return 255.0
         h, w = frame_a.shape[:2]
         x1, y1, x2, y2 = roi_to_pixels(self.rois[roi_name], w, h)
-        ga = cv2.cvtColor(frame_a[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
-        gb = cv2.cvtColor(frame_b[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+        if roi_name == "banner":
+            # Ignore scrolling chat at the edges and video behind the centered white heading.
+            margin = (x2 - x1) // 4
+            x1 += margin
+            x2 -= margin
+            ga = _white_intensity(frame_a[y1:y2, x1:x2])
+            gb = _white_intensity(frame_b[y1:y2, x1:x2])
+        else:
+            ga = cv2.cvtColor(frame_a[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+            gb = cv2.cvtColor(frame_b[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
         return float(np.mean(cv2.absdiff(ga, gb)))
 
     @staticmethod
@@ -803,6 +812,29 @@ class VisionDetector:
         if re.search(r"\b(cant|can't|wont|won't|did|how|why|anyone|someone|please|plz|help|you|u|i)\b", norm):
             return False
         return True
+
+    @staticmethod
+    def _has_split_winner_heading(hits: List[Tuple[List[List[float]], str, float]]) -> bool:
+        """Confetti can clip 'Giveaway' and separate it from 'Winner' on the same line."""
+        prefixes, winners = [], []
+        for box, text, _ in hits:
+            token = text.strip().lower()
+            if len(box) == 0 or token not in ("giveaw", "giveawa", "giveaway", "winner"):
+                continue
+            bounds, _ = VisionDetector._ocr_boxes_bounds([box], 0, 0)
+            if token == "winner":
+                winners.append(bounds)
+            else:
+                prefixes.append(bounds)
+
+        for _, top, right, bottom in prefixes:
+            for left, y1, _, y2 in winners:
+                height = min(bottom - top, y2 - y1)
+                overlap = min(bottom, y2) - max(top, y1)
+                gap = left - right
+                if height > 0 and overlap >= 0.5 * height and 0 <= gap <= 2 * height:
+                    return True
+        return False
 
     @staticmethod
     def _is_winner_banner_line(line: str) -> bool:

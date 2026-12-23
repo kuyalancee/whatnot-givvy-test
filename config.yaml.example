@@ -63,7 +63,7 @@ vision:
     poll_close: [0.80, 0.12, 0.16, 0.12]
     enter_modal: [0.02, 0.08, 0.96, 0.57]
     another_time_prompt: [0.03, 0.84, 0.45, 0.12]
-    banner: [0.02, 0.06, 0.96, 0.22]
+    banner: [0.02, 0.06, 0.96, 0.35]
     streamer_header: [0.08, 0.01, 0.58, 0.09]
     video_center: [0.15, 0.28, 0.70, 0.34]
     chat_input: [0.02, 0.55, 0.65, 0.33]

@@ -652,7 +652,7 @@ class GiveawayStateMachine:
             self._retry_unconfirmed_entry(modal_open=False)
         elif self.mode == RunMode.HOP:
             reason = "Winner announced" if self._entry_status == EntryStatus.COMPLETED else "Cycle reset detected"
-            self._transition(BotState.HOPPING, f"{reason} -> hopping")
+            self._hop_after_giveaway(frame, reason)
         else:
             self._transition(BotState.SCANNING, "Next giveaway detected -> staying")
 
@@ -764,7 +764,7 @@ class GiveawayStateMachine:
                 self._handle_gift_reset(frame)
                 return
             if self.mode == RunMode.HOP:
-                self._transition(BotState.HOPPING, "Winner announced -> hopping")
+                self._hop_after_giveaway(frame, "Winner announced")
             else:
                 # Wait briefly for banner to clear before scanning for next giveaway
                 if state_elapsed >= 4.0:
@@ -790,7 +790,7 @@ class GiveawayStateMachine:
 
         if state_elapsed >= verify_window:
             if self.mode == RunMode.HOP:
-                self._transition(BotState.HOPPING, "Outcome verified -> hopping")
+                self._hop_after_giveaway(frame, "Outcome verified")
             else:
                 self._set_entry_status(EntryStatus.IDLE)
                 self._transition(BotState.SCANNING, "Outcome verified -> staying to scan")
@@ -858,7 +858,12 @@ class GiveawayStateMachine:
 
         self._hop_direction = "up" if random.random() < up_chance else "down"
 
-    def _handle_hopping(self, frame: np.ndarray) -> None:
+    def _hop_after_giveaway(self, frame: np.ndarray, reason: str) -> None:
+        """Swipe on the deciding frame using the host saved at entry or rechecked on reset."""
+        self._transition(BotState.HOPPING, f"{reason} -> hopping")
+        self._handle_hopping(frame, reuse_entry_handle=True)
+
+    def _handle_hopping(self, frame: np.ndarray, *, reuse_entry_handle: bool = False) -> None:
         up_chance = float(self.beh.get("random_up_chance", 0.50))
         direction = self._hop_direction if (self.mode == RunMode.HOP and up_chance > 0.0) else "down"
         if self.dry_run:
@@ -870,7 +875,7 @@ class GiveawayStateMachine:
             return
 
         h, w = frame.shape[:2]
-        before_handle = self.vision.detect_streamer_handle(frame)
+        before_handle = self._known_stream_handle if reuse_entry_handle else self.vision.detect_streamer_handle(frame)
         sx, sy, ex, ey, dur = self._swipe_coords(w, h, direction)
 
         self.controller.swipe(sx, sy, ex, ey, duration_ms=dur)

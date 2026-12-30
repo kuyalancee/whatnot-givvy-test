@@ -191,6 +191,7 @@ def test_async_frame_grabber_interval_can_change_at_runtime() -> None:
         (BotState.ENTERING, False, 0.25),
         (BotState.VERIFYING_OUTCOME, False, 0.25),
         (BotState.ENTERED_WAITING, False, 1.0),
+        (BotState.RELAUNCHING, False, 1.0),
         (BotState.SCANNING, True, 1.0),
     ],
 )

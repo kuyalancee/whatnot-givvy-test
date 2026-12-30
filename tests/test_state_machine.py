@@ -72,6 +72,7 @@ class StubVision:
         self.poll_close_center: Optional[Tuple[int, int]] = None
         self.banner_status = BannerStatus.NONE
         self.ended_full = False
+        self.android_homepage_point = None
         self.homepage_point = None
         self.streamer_handle = None
         self.video_diff = 10.0
@@ -136,6 +137,9 @@ class StubVision:
     def detect_stream_ended_full(self, frame: np.ndarray) -> bool:
         self._ocr("stream_ended")
         return self.ended_full
+
+    def detect_android_homepage(self, frame: np.ndarray):
+        return self.android_homepage_point
 
     def detect_homepage(self, frame: np.ndarray):
         self._ocr("homepage")
@@ -917,6 +921,146 @@ def test_homepage_recovery_taps_first_stream(config: dict) -> None:
     assert ctrl.taps == [(140, 340)]
     assert bot.state == BotState.SCANNING
     assert bot.stats.streams_visited == 2
+
+
+@pytest.mark.parametrize(
+    "state",
+    [BotState.SCANNING, BotState.ENTERING, BotState.ENTERED_WAITING, BotState.VERIFYING_OUTCOME, BotState.HOPPING],
+)
+def test_android_homepage_preempts_stream_actions(config: dict, state: BotState) -> None:
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision(confirm_frames=1)
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=clock.advance)
+    bot.state = state
+    vis.raw_pill = PillState.GIFT
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    vis.android_homepage_point = (430, 174)
+    clock.advance(60)
+    snap = bot.step()
+    assert ctrl.taps == [(430, 174)]
+    assert not ctrl.swipes and not ctrl.backs
+    assert snap.state == BotState.RELAUNCHING
+    assert snap.pill is None
+    assert bot.last_input_at == clock()
+    assert bot.stats.streams_visited == 1
+    assert vis.ocr_calls == []
+
+
+def test_relaunch_waits_for_first_stream_and_resumes_hopping(config: dict) -> None:
+    config["behavior"].update(no_giveaway_timeout_hop_sec=2, stale_frame_timeout_sec=4)
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.HOP, clock=clock, sleeper=clock.advance)
+    bot._hop_direction = "up"
+    bot._known_stream_handle = "old_host"
+    vis.android_homepage_point = (430, 174)
+    bot.step()
+    assert ctrl.taps == [(430, 174)]
+    clock.advance(1)
+    bot.step()  # Launcher still visible while the app starts.
+    vis.android_homepage_point = None
+    vis.video_diff = 0
+    vis.raw_pill = PillState.GIFT
+    for _ in range(9):
+        clock.advance(1)
+        bot.step()
+    assert ctrl.taps == [(430, 174)]
+    assert not ctrl.swipes and not ctrl.backs
+    assert bot.stats.streams_visited == 1
+    assert bot.stats.stalls_recovered == 0
+
+    vis.homepage_point = (140, 460)
+    clock.advance(1)
+    bot.step()
+    assert ctrl.taps == [(430, 174), (140, 460)]
+    assert bot.last_input_at == clock()
+    assert bot.state == BotState.SCANNING
+    assert bot.stats.streams_visited == 2
+    assert bot._known_stream_handle is None
+    vis.homepage_point = None
+    vis.raw_pill = PillState.NONE
+    clock.advance(2.1)
+    bot.step()
+    assert bot.state == BotState.HOPPING
+    bot.step()
+    assert len(ctrl.swipes) == 1
+    assert ctrl.swipes[0][1] > ctrl.swipes[0][3]
+
+
+def test_crash_abandons_unconfirmed_entry(config: dict) -> None:
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, mode=RunMode.STAY, clock=clock, sleeper=clock.advance)
+    bot.state = BotState.ENTERING
+    vis.modal_action = ModalAction.ENTER_BUTTON
+    bot.step()
+    assert bot.stats.giveaways_entered == 1
+    vis.modal_action = ModalAction.NONE
+    vis.android_homepage_point = (430, 174)
+    bot.step()
+    assert bot.stats.giveaways_entered == 0
+    assert bot.mode == RunMode.STAY
+
+
+def test_crash_during_hop_relaunches_before_swipe_retry(config: dict) -> None:
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    vis.header_diff = 0
+    vis.detect_android_homepage = Mock(side_effect=[None, (430, 174)])
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=clock.advance)
+    bot.state = BotState.HOPPING
+    bot.step()
+    assert ctrl.taps == [(430, 174)]
+    assert len(ctrl.swipes) == 1
+    assert bot.stats.streams_visited == 1
+    assert bot.state == BotState.RELAUNCHING
+
+
+def test_relaunch_retries_only_when_launcher_is_still_visible(config: dict) -> None:
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=clock.advance)
+    vis.android_homepage_point = (430, 174)
+    bot.step()
+    clock.advance(9)
+    bot.step()
+    assert ctrl.taps == [(430, 174)]
+    vis.android_homepage_point = (265, 174)
+    clock.advance(7)
+    bot.step()
+    assert ctrl.taps == [(430, 174), (265, 174)]
+    vis.android_homepage_point = None
+    clock.advance(35)
+    bot.step()
+    assert bot.state == BotState.SCANNING
+    assert len(ctrl.taps) == 2 and not ctrl.swipes
+
+
+def test_android_homepage_dry_run_does_not_send_input(config: dict) -> None:
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    vis.android_homepage_point = (430, 174)
+    bot = GiveawayStateMachine(ctrl, vis, config, dry_run=True, clock=clock, sleeper=clock.advance)
+    snap = bot.step()
+    assert "DRY-RUN" in snap.last_action and "Whatnot" in snap.last_action
+    assert not ctrl.taps and not ctrl.swipes and not ctrl.backs
+
+
+def test_main_defers_external_app_back_during_relaunch(config: dict, monkeypatch) -> None:
+    import main
+
+    clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
+    vis.android_homepage_point = (430, 174)
+    bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=clock.advance)
+    grabber = Mock()
+    grabber.get_frame.return_value = (ctrl.screencap(), 1)
+    recover = Mock(return_value=None)
+    monkeypatch.setattr("sys.argv", ["main.py", "--config", str(ROOT / "config.yaml.example")])
+    monkeypatch.setattr(main, "time", Mock(monotonic=clock, sleep=clock.advance))
+    monkeypatch.setattr(main, "find_bluestacks_window", Mock(return_value=None))
+    monkeypatch.setattr(main, "AdbClient", Mock())
+    monkeypatch.setattr(main, "VisionDetector", Mock(return_value=vis))
+    monkeypatch.setattr(main, "GiveawayStateMachine", Mock(return_value=bot))
+    monkeypatch.setattr(main, "AsyncFrameGrabber", Mock(return_value=grabber))
+    monkeypatch.setattr(main, "recover_if_external_app", recover)
+    monkeypatch.setattr(main, "_poll_console_hotkey", lambda: "quit")
+    assert main.main() == 0
+    assert ctrl.taps == [(430, 174)]
+    recover.assert_not_called()
 
 
 def test_hopping_up_detects_top_of_feed_by_matching_streamer_handle(config: dict) -> None:

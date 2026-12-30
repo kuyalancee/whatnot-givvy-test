@@ -23,6 +23,9 @@ from src.vision import (
 
 logger = logging.getLogger(__name__)
 
+RELAUNCH_RETRY_SEC = 15.0
+RELAUNCH_TIMEOUT_SEC = 30.0
+
 
 class BotState(str, Enum):
     SCANNING = "SCANNING"
@@ -30,6 +33,7 @@ class BotState(str, Enum):
     ENTERED_WAITING = "ENTERED_WAITING"
     VERIFYING_OUTCOME = "VERIFYING_OUTCOME"
     HOPPING = "HOPPING"
+    RELAUNCHING = "RELAUNCHING"
 
 
 class RunMode(str, Enum):
@@ -138,10 +142,7 @@ class GiveawayStateMachine:
         self._prompt_dismiss_attempts: int = 0
         self._last_prompt_dismiss_at: float = 0.0
         self._last_poll_dismiss_at: float = 0.0
-        self._hop_direction: str = "down"
-        self._hops_in_direction: int = 0
-        self._consecutive_dead_up_hops: int = 0
-        self._pending_hop_dead: bool = False
+        self._reset_hops()
 
     def toggle_mode(self) -> RunMode:
         """Toggle between STAY and HOP cleanly at runtime."""
@@ -166,9 +167,10 @@ class GiveawayStateMachine:
             BotState.ENTERED_WAITING,
             BotState.VERIFYING_OUTCOME,
             BotState.HOPPING,
+            BotState.RELAUNCHING,
         ):
             self.vision.debouncer.reset()
-        if new_state == BotState.SCANNING:
+        if new_state in (BotState.SCANNING, BotState.RELAUNCHING):
             self._last_modal_detect = None
             self._last_banner_detect = None
             self._last_banner_check_at = 0.0
@@ -206,6 +208,16 @@ class GiveawayStateMachine:
         if frame is None:
             frame = self.controller.screencap()
 
+        # A crash can interrupt any action, including a pending swipe or Enter tap.
+        if self._try_relaunch_whatnot(frame):
+            return self._snapshot(None)
+        if self.state == BotState.RELAUNCHING:
+            if not self._try_open_first_stream(frame) and now - self.state_entered_at >= RELAUNCH_TIMEOUT_SEC:
+                # Whatnot may have restored a stream directly. Resume on a fresh frame.
+                self._last_motion_at = self.clock()
+                self._transition(BotState.SCANNING, "Whatnot launch timeout -> rescanning")
+            return self._snapshot(None)
+
         previous_frame = self._last_frame if self.state == BotState.VERIFYING_OUTCOME else None
         stale_elapsed = self._update_motion(frame, now)
         state_elapsed = now - self.state_entered_at
@@ -235,6 +247,9 @@ class GiveawayStateMachine:
         elif self.state == BotState.HOPPING:
             self._handle_hopping(frame)
 
+        return self._snapshot(pill)
+
+    def _snapshot(self, pill: Optional[PillDetection]) -> StepSnapshot:
         return StepSnapshot(
             state=self.state,
             mode=self.mode,
@@ -345,19 +360,45 @@ class GiveawayStateMachine:
 
         # Decoupled homepage recovery check (every 3.0s to avoid extra OCR calls per frame)
         if now - self._last_homepage_check_at >= 3.0:
-            first_stream = self.vision.detect_homepage(frame)
-            self._last_homepage_check_at = self.clock()
-            if first_stream is not None:
-                fx, fy = first_stream
-                if self.dry_run:
-                    self.last_action = f"[DRY-RUN] Homepage detected -> would tap first stream at ({fx}, {fy})"
-                    logger.info(self.last_action)
-                    return True
-                tapped = self.controller.tap(fx, fy, jitter_px=int(self.hum.get("tap_jitter_px", 5)))
-                self._settle_after_input(float(self.beh.get("post_swipe_settle_sec", 0.9)))
-                self._start_new_stream(f"Homepage detected -> tapped first stream at {tapped}")
-                return True
+            return self._try_open_first_stream(frame)
         return False
+
+    def _try_relaunch_whatnot(self, frame: np.ndarray) -> bool:
+        """Consume launcher frames without repeating the tap during a slow launch."""
+        icon = self.vision.detect_android_homepage(frame)
+        if icon is None:
+            return False
+        if self.state == BotState.RELAUNCHING and self.clock() - self.state_entered_at < RELAUNCH_RETRY_SEC:
+            return True
+        if self.dry_run:
+            self.last_action = f"[DRY-RUN] Android launcher -> would tap Whatnot at {icon}"
+            logger.info(self.last_action)
+            return True
+
+        tapped = self.controller.tap(*icon, jitter_px=int(self.hum.get("tap_jitter_px", 5)))
+        self.last_input_at = self.clock()
+        self._last_frame = None
+        self._set_entry_status(EntryStatus.IDLE)
+        self._reset_stream_handle_state()
+        self._reset_hops()
+        self._transition(BotState.RELAUNCHING, f"Android launcher -> tapped Whatnot at {tapped}, waiting for Home")
+        return True
+
+    def _try_open_first_stream(self, frame: np.ndarray) -> bool:
+        first_stream = self.vision.detect_homepage(frame)
+        self._last_homepage_check_at = self.clock()
+        if first_stream is None:
+            return False
+        if self.dry_run:
+            self.last_action = f"[DRY-RUN] Homepage detected -> would tap first stream at {first_stream}"
+            logger.info(self.last_action)
+            return True
+        tapped = self.controller.tap(*first_stream, jitter_px=int(self.hum.get("tap_jitter_px", 5)))
+        self._settle_after_input(float(self.beh.get("post_swipe_settle_sec", 0.9)))
+        if self.state == BotState.HOPPING:
+            self._advance_ping_pong(hit_top=True)
+        self._start_new_stream(f"Homepage detected -> tapped first stream at {tapped}")
+        return True
 
     def _start_new_stream(self, reason: str, cached_handle: Optional[str] = None) -> None:
         """Start fresh after a stream change, whether the user or the bot swiped."""
@@ -817,22 +858,22 @@ class GiveawayStateMachine:
         )
         return sx, sy, ex, ey, dur
 
+    def _reset_hops(self, down_hops: int = 0) -> None:
+        self._hop_direction = "down"
+        self._hops_in_direction = down_hops
+        self._consecutive_dead_up_hops = 0
+        self._pending_hop_dead = False
+
     def _advance_ping_pong(self, hit_top: bool = False) -> None:
         min_down = int(self.beh.get("min_down_hops_before_random", 2))
         up_chance = float(self.beh.get("random_up_chance", 0.50))
         if self.mode != RunMode.HOP or up_chance <= 0.0:
-            self._hop_direction = "down"
-            self._hops_in_direction = 0
-            self._consecutive_dead_up_hops = 0
-            self._pending_hop_dead = False
+            self._reset_hops()
             return
 
         if hit_top:
             # Hit top of feed while swiping UP and immediately swiped DOWN once
-            self._hop_direction = "down"
-            self._hops_in_direction = 1
-            self._consecutive_dead_up_hops = 0
-            self._pending_hop_dead = False
+            self._reset_hops(down_hops=1)
             return
 
         if self._hop_direction == "down":
@@ -885,13 +926,7 @@ class GiveawayStateMachine:
 
         # Verify stream changed (handle equality first, pixel diff fallback) or recover homepage
         after_frame = self.controller.screencap()
-        first_stream = self.vision.detect_homepage(after_frame)
-        if first_stream is not None:
-            fx, fy = first_stream
-            tapped = self.controller.tap(fx, fy, jitter_px=int(self.hum.get("tap_jitter_px", 5)))
-            self._settle_after_input(settle)
-            self._advance_ping_pong(hit_top=True)
-            self._start_new_stream(f"Landed on homepage after swipe -> tapped first stream at {tapped}")
+        if self._try_relaunch_whatnot(after_frame) or self._try_open_first_stream(after_frame):
             return
 
         after_handle = self.vision.detect_streamer_handle(after_frame)

@@ -25,7 +25,7 @@ python -m pip install -r requirements.txt
 ### launch:
 1. clone and cd to dir
 2. copy `config.yaml.example` to `config.yaml` and customize (e.g., `blocked_hosts`, timeouts)
-3. have instance open and be in stream
+3. open a stream, the Whatnot Home feed, or the BlueStacks launcher with the Whatnot icon visible
 4. terminal (hop default):
 ```powershell
    python main.py 

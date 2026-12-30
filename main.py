@@ -121,7 +121,7 @@ class AsyncFrameGrabber:
 def capture_interval_for(state: BotState, paused: bool, behavior: dict) -> float:
     """Capture pacing: fast while hunting/entering giveaways, slow while nothing is time-critical."""
     fast = float(behavior.get("poll_interval_sec", 0.25))
-    if paused or state == BotState.ENTERED_WAITING:
+    if paused or state in (BotState.ENTERED_WAITING, BotState.RELAUNCHING):
         return max(fast, float(behavior.get("idle_poll_interval_sec", 1.0)))
     return fast
 
@@ -306,7 +306,7 @@ def main() -> int:
                     )
                     snap = bot.step(frame)
                     now_m = time.monotonic()
-                    if now_m - last_focus_check_at >= 5.0:
+                    if bot.state != BotState.RELAUNCHING and now_m - last_focus_check_at >= 5.0:
                         last_focus_check_at = now_m
                         ext_pkg = recover_if_external_app(adb, dry_run=args.dry_run)
                         if ext_pkg is not None:

@@ -658,13 +658,41 @@ class VisionDetector:
         combined = " ".join(txt.lower() for _, txt, _ in hits)
         return self._is_ended_text(combined)
 
+    def detect_android_homepage(self, frame: np.ndarray) -> Optional[Tuple[int, int]]:
+        """Find the yellow Whatnot logo and its label on the BlueStacks launcher."""
+        h, w = frame.shape[:2]
+        # Reject stream frames cheaply using the white Play search bar above the dark app grid.
+        x1, y1, x2, y2 = roi_to_pixels([0.18, 0.055, 0.64, 0.025], w, h)
+        if min(cv2.mean(frame[y1:y2, x1:x2])[:3]) < 215:
+            return None
+        if max(cv2.mean(frame[round(h * 0.09):round(h * 0.11), x1:x2])[:3]) > 100:
+            return None
+
+        # The app can move between slots. Only OCR labels below logo-sized yellow shapes.
+        top = round(h * 0.11)
+        grid = frame[top:round(h * 0.84)]
+        yellow = cv2.inRange(grid, (0, 180, 210), (85, 255, 255))
+        contours, _ = cv2.findContours(yellow, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for contour in contours:
+            x, y, width, height = cv2.boundingRect(contour)
+            if not (0.04 * w <= width <= 0.11 * w and 1.35 <= width / height <= 2.1):
+                continue
+            cx, cy = x + width // 2, top + y + height // 2
+            label = [cx / w - 0.10, cy / h + 0.037, 0.20, 0.04]
+            lx1, ly1, lx2, ly2 = roi_to_pixels(label, w, h)
+            # The label already has high contrast. CLAHE distorts it on small window captures.
+            hits = self._run_ocr(frame[ly1:ly2, lx1:lx2])
+            if "".join(text for _, text, _ in hits).lower().replace(" ", "") == "whatnot":
+                return cx, cy
+        return None
+
     def detect_homepage(self, frame: np.ndarray) -> Optional[Tuple[int, int]]:
         """Detect if Whatnot is on the Home feed and return the tap point for the first stream."""
         h, w = frame.shape[:2]
 
         # Safeguard: live streams show "Say something..." in the chat input bar.
         # Compare space-free: RapidOCR often merges it to "Saysomething.", and missing this
-        # early exit costs two extra full OCR passes (seconds) on every live-stream check.
+        # early exit costs an extra navigation OCR pass on every live-stream check.
         chat_roi_norm = self.rois.get("chat_input", [0.02, 0.78, 0.65, 0.10])
         cx1, cy1, cx2, cy2 = roi_to_pixels(chat_roi_norm, w, h)
         chat_hits = self._run_ocr(preprocess_for_ocr(frame[cy1:cy2, cx1:cx2], scale=1.5))
@@ -705,18 +733,16 @@ class VisionDetector:
         if matches < 2:
             return None
 
-        # Find the first stream card in the top-left feed grid
+        # Navigation can render before the feed. Wait for the red viewer-count badge
+        # on the first thumbnail, then tap inside the video below it.
         card_norm = self.rois.get("homepage_first_card", [0.03, 0.15, 0.47, 0.42])
         fx1, fy1, fx2, fy2 = roi_to_pixels(card_norm, w, h)
-        card_hits = self._run_ocr(preprocess_for_ocr(frame[fy1:fy2, fx1:fx2], scale=1.5))
-        for box, txt, _score in card_hits:
-            low = txt.lower()
-            if "live" in low or re.search(r"\b\d+\b", low):
-                ys = [p[1] / 1.5 for p in box]
-                target_y = min(int(h * 0.48), max(int(h * 0.22), int(fy1 + min(ys) + h * 0.10)))
-                return (int(w * 0.26), target_y)
-
-        return (int(w * 0.26), int(h * 0.36))
+        red = cv2.inRange(frame[fy1:fy2, fx1:fx2], (15, 15, 205), (80, 80, 255))
+        contours, _ = cv2.findContours(red, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for x, y, width, height in sorted(map(cv2.boundingRect, contours), key=lambda box: box[1]):
+            if x < 0.10 * w and 0.05 * w <= width <= 0.22 * w and 0.012 * h <= height <= 0.05 * h:
+                return (fx1 + fx2) // 2, fy1 + y + round(h * 0.12)
+        return None
 
     def detect_streamer_handle(self, frame: np.ndarray) -> Optional[str]:
         """Extract the streamer's handle from the top-left header for reliable stream-change checks."""

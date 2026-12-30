@@ -105,6 +105,7 @@ def test_window_frame_in_android_coordinates(detector: VisionDetector, filename:
         ("VerifiedBuyer_whole_screen.png", PillState.NONE),
         ("poll_position_whole_screen.png", PillState.NONE),
         ("homepage.png", PillState.NONE),
+        ("android_homepage.png", PillState.NONE),
     ],
 )
 def test_pill_detection_across_all_refs(detector: VisionDetector, filename: str, expected: PillState) -> None:
@@ -375,9 +376,54 @@ def test_another_time_detection_handles_split_ocr_tokens(
     assert det.button_box is not None
 
 
+@pytest.mark.parametrize(
+    "size,small_window", [(None, False), ((540, 960), False), ((900, 1600), False), ((540, 960), True)]
+)
+def test_android_homepage_finds_whatnot_icon(detector: VisionDetector, size, small_window: bool) -> None:
+    frame = _load_viewport("android_homepage.png")
+    if small_window:
+        # Window capture maps a small BlueStacks surface back to Android input coordinates.
+        frame = cv2.resize(frame, (224, 398), interpolation=cv2.INTER_AREA)
+    if size:
+        frame = cv2.resize(frame, size, interpolation=cv2.INTER_LINEAR)
+    h, w = frame.shape[:2]
+    point = detector.detect_android_homepage(frame)
+    assert point is not None
+    assert 0.77 <= point[0] / w <= 0.82
+    assert 0.16 <= point[1] / h <= 0.20
+
+
+def test_android_homepage_follows_moved_icon(detector: VisionDetector) -> None:
+    frame = _load_viewport("android_homepage.png")
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = roi_to_pixels([0.70, 0.13, 0.20, 0.13], w, h)
+    offset = round(0.30 * w)
+    frame[y1:y2, x1 - offset:x2 - offset] = frame[y1:y2, x1:x2]
+    frame[y1:y2, x1:x2] = 0
+    point = detector.detect_android_homepage(frame)
+    assert point is not None
+    assert 0.47 <= point[0] / w <= 0.52
+    assert 0.16 <= point[1] / h <= 0.20
+
+
+@pytest.mark.parametrize("missing", [[0, 0, 1, 0.11], [0.70, 0.13, 0.20, 0.09], [0.70, 0.22, 0.20, 0.04]])
+def test_android_homepage_requires_launcher_icon_and_label(detector: VisionDetector, missing) -> None:
+    frame = _load_viewport("android_homepage.png")
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = roi_to_pixels(missing, w, h)
+    frame[y1:y2, x1:x2] = 0
+    assert detector.detect_android_homepage(frame) is None
+
+
+@pytest.mark.parametrize("filename", ["homepage.png", "unentered_whole_screen.png", "no_giveaways_running.png"])
+def test_android_homepage_ignores_whatnot(detector: VisionDetector, filename: str) -> None:
+    assert detector.detect_android_homepage(_load_viewport(filename)) is None
+
+
 def test_homepage_detector_ignores_live_streams(detector: VisionDetector) -> None:
     assert detector.detect_homepage(_load_viewport("unentered_whole_screen.png")) is None
     assert detector.detect_homepage(_load_viewport("no_giveaways_running.png")) is None
+    assert detector.detect_homepage(_load_viewport("android_homepage.png")) is None
 
 
 @pytest.mark.parametrize("filename", ["readmepic.png", "540x960_Whole_Screen.png"])
@@ -385,7 +431,7 @@ def test_homepage_detector_exits_after_chat_ocr_when_spaces_dropped(
     detector: VisionDetector, monkeypatch: pytest.MonkeyPatch, filename: str
 ) -> None:
     """RapidOCR often reads the chat bar as 'Saysomething.'; the live-stream guard must still
-    short-circuit after one OCR pass instead of running the slow nav + card passes."""
+    short-circuit after one OCR pass instead of running the slow navigation check."""
     calls = []
     original = detector._run_ocr
 
@@ -408,7 +454,15 @@ def test_homepage_detector_finds_first_stream(detector: VisionDetector) -> None:
     assert pt is not None
     h, w = frame.shape[:2]
     assert int(w * 0.10) <= pt[0] <= int(w * 0.42)
-    assert int(h * 0.25) <= pt[1] <= int(h * 0.55)
+    assert int(h * 0.45) <= pt[1] <= int(h * 0.73)
+
+
+def test_homepage_waits_for_first_stream_to_load(detector: VisionDetector) -> None:
+    frame = _load_viewport("homepage.png")
+    h, w = frame.shape[:2]
+    # The navigation, category tabs and second stream can appear before the first card.
+    frame[round(h * 0.33):round(h * 0.90), :w // 2] = 30
+    assert detector.detect_homepage(frame) is None
 
 
 @pytest.mark.parametrize(

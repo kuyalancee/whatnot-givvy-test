@@ -19,6 +19,10 @@ class WindowCaptureError(RuntimeError):
     """The configured BlueStacks window cannot supply a usable frame."""
 
 
+class BlankWindowFrameError(WindowCaptureError):
+    """The display was captured but has no visible content yet."""
+
+
 @dataclass(frozen=True)
 class BlueStacksWindowInfo:
     hwnd: int
@@ -143,7 +147,7 @@ def android_frame(surface: np.ndarray, size: ScreenSize) -> np.ndarray:
     frame = cv2.cvtColor(surface, cv2.COLOR_BGRA2BGR)
     darkest, lightest, _, _ = cv2.minMaxLoc(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
     if darkest == lightest:
-        raise WindowCaptureError("BlueStacks returned a blank frame. Check the renderer or use --capture adb.")
+        raise BlankWindowFrameError("BlueStacks returned a blank frame. Check the renderer or use --capture adb.")
     if (width, height) != (size.width, size.height):
         frame = cv2.resize(frame, (size.width, size.height), interpolation=cv2.INTER_LINEAR)
     return frame

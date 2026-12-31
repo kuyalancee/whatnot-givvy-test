@@ -1040,27 +1040,79 @@ def test_android_homepage_dry_run_does_not_send_input(config: dict) -> None:
     assert not ctrl.taps and not ctrl.swipes and not ctrl.backs
 
 
-def test_main_defers_external_app_back_during_relaunch(config: dict, monkeypatch) -> None:
+@pytest.fixture
+def relaunch_cli(config: dict, monkeypatch):
     import main
 
     clock, ctrl, vis = FakeClock(), FakeController(), StubVision()
-    vis.android_homepage_point = (430, 174)
     bot = GiveawayStateMachine(ctrl, vis, config, clock=clock, sleeper=clock.advance)
     grabber = Mock()
-    grabber.get_frame.return_value = (ctrl.screencap(), 1)
-    recover = Mock(return_value=None)
     monkeypatch.setattr("sys.argv", ["main.py", "--config", str(ROOT / "config.yaml.example")])
     monkeypatch.setattr(main, "time", Mock(monotonic=clock, sleep=clock.advance))
-    monkeypatch.setattr(main, "find_bluestacks_window", Mock(return_value=None))
     monkeypatch.setattr(main, "AdbClient", Mock())
     monkeypatch.setattr(main, "VisionDetector", Mock(return_value=vis))
     monkeypatch.setattr(main, "GiveawayStateMachine", Mock(return_value=bot))
     monkeypatch.setattr(main, "AsyncFrameGrabber", Mock(return_value=grabber))
+    return clock, ctrl, vis, grabber
+
+
+def test_main_defers_external_app_back_during_relaunch(relaunch_cli, monkeypatch) -> None:
+    import main
+
+    _, ctrl, vis, grabber = relaunch_cli
+    vis.android_homepage_point = (430, 174)
+    grabber.get_frame.return_value = (ctrl.screencap(), 1)
+    recover = Mock(return_value=None)
+    monkeypatch.setattr(main, "find_bluestacks_window", Mock(return_value=None))
     monkeypatch.setattr(main, "recover_if_external_app", recover)
     monkeypatch.setattr(main, "_poll_console_hotkey", lambda: "quit")
     assert main.main() == 0
     assert ctrl.taps == [(430, 174)]
     recover.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "gap, expected_frames, exit_code, opened_stream",
+    [
+        pytest.param(["blank"] * 10, 12, 0, True, id="home-after-loading"),
+        pytest.param(["blank"] * 30, 31, 1, False, id="persistent-blank"),
+        pytest.param(["blank"], 2, 0, False, id="quit-while-loading"),
+        pytest.param(["wrong-aspect"], 2, 1, False, id="other-capture-error"),
+    ],
+)
+def test_window_capture_during_relaunch(relaunch_cli, monkeypatch, gap, expected_frames, exit_code, opened_stream) -> None:
+    import main
+    import sys
+
+    from src.adb_client import ScreenSize
+    from src.bluestacks_window import android_frame
+
+    clock, ctrl, vis, grabber = relaunch_cli
+    vis.detect_android_homepage = Mock(side_effect=[(430, 174), None])
+    vis.homepage_point = (143, 504)
+    # Run BlueStacks' actual frame validation between the launcher and the Home feed.
+    blank = np.zeros((16, 9, 4), dtype=np.uint8)
+    visible = blank.copy()
+    visible[:8] = 255
+    surfaces = {"blank": blank, "wrong-aspect": visible.transpose(1, 0, 2)}
+    frames = iter([visible, *(surfaces[kind] for kind in gap), visible])
+
+    def get_frame(*, last_seq, **kwargs):
+        clock.advance(1)
+        return android_frame(next(frames), ScreenSize(540, 960)), last_seq + 1
+
+    window = Mock(hwnd=1, is_minimized=False, window_width=414, window_height=696, window_left=533, window_top=0)
+    grabber.get_frame.side_effect = get_frame
+    sys.argv.extend(["--capture", "window"])
+    monkeypatch.setattr(main, "find_bluestacks_window", Mock(return_value=window))
+    monkeypatch.setattr(main, "_poll_console_hotkey", Mock(side_effect=[None] * (expected_frames - 1) + ["quit"]))
+
+    assert main.main() == exit_code
+    assert grabber.get_frame.call_count == expected_frames
+    assert ctrl.taps == ([(430, 174), (143, 504)] if opened_stream else [(430, 174)])
+    assert vis.ocr_calls == (["homepage"] if opened_stream else [])
+    assert not ctrl.swipes and not ctrl.backs
+    grabber.stop.assert_called_once()
 
 
 def test_hopping_up_detects_top_of_feed_by_matching_streamer_handle(config: dict) -> None:

@@ -15,9 +15,14 @@ import numpy as np
 import yaml
 
 from src.adb_client import AdbClient, AdbError
-from src.bluestacks_window import WindowCaptureError, capture_bluestacks, find_bluestacks_window
+from src.bluestacks_window import (
+    BlankWindowFrameError,
+    WindowCaptureError,
+    capture_bluestacks,
+    find_bluestacks_window,
+)
 from src.debug_overlay import DebugOverlay
-from src.state_machine import BotState, GiveawayStateMachine, RunMode
+from src.state_machine import RELAUNCH_TIMEOUT_SEC, BotState, GiveawayStateMachine, RunMode
 from src.vision import OcrFatalError, VisionDetector, is_out_of_memory
 
 try:
@@ -279,6 +284,7 @@ def main() -> int:
     grabber.start()
 
     paused = False
+    waiting_for_window = False
     last_seq = 0
     exit_code = 0
     consecutive_adb_errors = 0
@@ -304,6 +310,7 @@ def main() -> int:
                     frame, last_seq = grabber.get_frame(
                         last_seq=last_seq, min_started_at=bot.last_input_at, timeout_sec=interval + 2.0
                     )
+                    waiting_for_window = False
                     snap = bot.step(frame)
                     now_m = time.monotonic()
                     if bot.state != BotState.RELAUNCHING and now_m - last_focus_check_at >= 5.0:
@@ -322,9 +329,19 @@ def main() -> int:
                         overlay.render(frame, snap, config["vision"]["rois"])
                 consecutive_adb_errors = 0
             except WindowCaptureError as exc:
-                logger.error("Window capture stopped: %s", exc)
-                exit_code = 1
-                break
+                # A blank startup screen is normal. Skip this tick, keeping hotkeys and capture pacing active.
+                if (
+                    isinstance(exc, BlankWindowFrameError)
+                    and bot.state == BotState.RELAUNCHING
+                    and time.monotonic() - bot.state_entered_at < RELAUNCH_TIMEOUT_SEC
+                ):
+                    if not waiting_for_window:
+                        logger.info("BlueStacks display is blank while Whatnot loads. Waiting for the next frame.")
+                        waiting_for_window = True
+                else:
+                    logger.error("Window capture stopped: %s", exc)
+                    exit_code = 1
+                    break
             except AdbError as exc:
                 consecutive_adb_errors += 1
                 backoff = min(10.0, float(consecutive_adb_errors))
